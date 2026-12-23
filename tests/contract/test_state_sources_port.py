@@ -14,11 +14,16 @@ from ky.models import ContractError, load_config, load_review_items
 from ky.schedule.completion import CompletionEvent, VocabProgress
 from ky.schedule.longitudinal import DayPlan
 from ky.schedule.planning import Phase, RoutePlan
-from ky.storage.day_plan_store import DayPlanRecord, DayPlanStore, StorageError
+from ky.file_io.records import StorageError
+from ky.freeze.event_store import FreezeEventStore
+from ky.learning_state.plan_sources import read_plan_state_sources
+from ky.plan_store.day import DayPlanRecord, DayPlanStore
+from ky.schedule.completion_store import CompletionStore
+from ky.schedule.monthly_close_store import MonthCloseStore
 from ky.schedule.monthly_close import close_month
 from ky.storage.review_shards import ReviewShardStore
 from ky.storage.review_shards import StorageError as ReviewStorageError
-from ky.storage.route_store import RoutePlanStore
+from ky.plan_store.route import RoutePlanStore
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -93,23 +98,23 @@ class DayPlanSourcesTests(unittest.TestCase):
         self.store.write_day_plan(current, actor="ai:test", input_hash="a" * 64)
         self.store.write_day_plan(other)
         for day in (self.first_day, self.second_day):
-            self.store.write_completion_event(CompletionEvent(
+            CompletionStore(self.root).write_completion_event(CompletionEvent(
                 day=day, vocab=VocabProgress(delivered_words=(day.isoformat(),))
             ))
-        self.store.write_freeze_record(self.first_day, {"reason": "test"})
-        self.store.write_resume_record(self.second_day, {"reason": "test"})
+        FreezeEventStore(self.root).write_freeze_record(self.first_day, {"reason": "test"})
+        FreezeEventStore(self.root).write_resume_record(self.second_day, {"reason": "test"})
         return current, other
 
     def test_current_plans_events_and_sources_match_their_stores(self) -> None:
         current_plans = self._populate()
-        self.store.write_month_close(
+        MonthCloseStore(self.root).write_month_close(
             close_month(
                 self.first_day.year, self.first_day.month, (current_plans[0],),
                 subject_weights=WEIGHTS,
             )
         )
 
-        result = self.store.read_state_sources()
+        result = read_plan_state_sources(self.root)
         self.assertEqual(
             result.plans,
             tuple(
@@ -127,10 +132,10 @@ class DayPlanSourcesTests(unittest.TestCase):
                 event
                 for month in sorted({(day.year, day.month) for day in
                                      (self.first_day, self.second_day)})
-                for event in self.store.load_month_completions(*month)
+                for event in CompletionStore(self.root).load_month_completions(*month)
             ),
         )
-        self.assertEqual(result.freeze_events, self.store.freeze_events())
+        self.assertEqual(result.freeze_events, FreezeEventStore(self.root).freeze_events())
         self.assertEqual(
             [event.kind for event in result.freeze_events], ["freeze", "resume"]
         )
@@ -158,7 +163,7 @@ class DayPlanSourcesTests(unittest.TestCase):
     def test_each_month_manifest_is_read_once(self) -> None:
         self._populate()
         result = _assert_each_source_read_once(
-            self, self.store.read_state_sources,
+            self, lambda: read_plan_state_sources(self.root),
             lambda value: (self.root / relative for relative in value.sources),
         )
         manifest_paths = [
@@ -173,17 +178,17 @@ class DayPlanSourcesTests(unittest.TestCase):
         misplaced.parent.mkdir()
         misplaced.write_bytes(b"schema_version: 2\ndays: []\n")
         with self.assertRaisesRegex(StorageError, "not at its store path"):
-            self.store.read_state_sources()
+            read_plan_state_sources(self.root)
 
     def test_misplaced_completion_event_is_rejected(self) -> None:
-        self.store.write_completion_event(CompletionEvent(day=self.first_day))
+        CompletionStore(self.root).write_completion_event(CompletionEvent(day=self.first_day))
         original = self.root / self.first_day.strftime("%Y-%m") / (
             f"completion--{self.first_day.isoformat()}.yaml"
         )
         misplaced = self.root / f"completion--{self.first_day.isoformat()}.yaml"
         misplaced.write_bytes(original.read_bytes())
         with self.assertRaises(StorageError):
-            self.store.read_state_sources()
+            read_plan_state_sources(self.root)
 
     def test_current_plan_hash_mismatch_is_rejected(self) -> None:
         self.store.write_day_plan(_plan(self.first_day))
@@ -191,10 +196,10 @@ class DayPlanSourcesTests(unittest.TestCase):
                              "day_plans").glob("*.yaml"))
         current_path.write_bytes(current_path.read_bytes() + b"\n")
         with self.assertRaises(StorageError):
-            self.store.read_state_sources()
+            read_plan_state_sources(self.root)
 
     def test_missing_root_is_empty(self) -> None:
-        result = DayPlanStore(self.root / "absent").read_state_sources()
+        result = read_plan_state_sources(self.root / "absent")
         self.assertEqual(result.plans, ())
         self.assertEqual(result.completions, ())
         self.assertEqual(result.freeze_events, ())
@@ -313,11 +318,14 @@ class InvalidStoreRootTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             occupied = Path(directory) / "state"
             occupied.write_bytes(b"occupied")
-            for store in (DayPlanStore(occupied), ReviewShardStore(occupied),
-                          RoutePlanStore(occupied)):
-                with self.subTest(store=type(store).__name__):
+            for name, read in (
+                ("plans", lambda: read_plan_state_sources(occupied)),
+                ("queue", ReviewShardStore(occupied).read_state_sources),
+                ("route", RoutePlanStore(occupied).read_state_sources),
+            ):
+                with self.subTest(store=name):
                     with self.assertRaisesRegex(ContractError, "not a directory"):
-                        store.read_state_sources()
+                        read()
 
     def test_missing_registered_current_plan_is_a_storage_error(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -325,7 +333,7 @@ class InvalidStoreRootTests(unittest.TestCase):
             written = store.write_day_plan(_plan(date(2026, 9, 15)))
             Path(written.path).unlink()
             with self.assertRaisesRegex(StorageError, "cannot read registered day plan"):
-                store.read_state_sources()
+                read_plan_state_sources(store.root)
 
 
 if __name__ == "__main__":

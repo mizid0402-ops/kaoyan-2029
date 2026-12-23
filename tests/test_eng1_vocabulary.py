@@ -17,7 +17,7 @@ import yaml
 from tests._resources import require_path
 
 from ky.schedule.completion import CompletionEvent, VocabProgress
-from ky.storage.day_plan_store import DayPlanStore
+from ky.schedule.completion_store import CompletionStore
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -172,7 +172,7 @@ class English1VocabularyRegressionTests(unittest.TestCase):
             self.assertIn(b"INSERT INTO delivery_log", old_source)
 
             plan_root = root / "state" / "plans"
-            store = DayPlanStore(plan_root)
+            store = CompletionStore(plan_root)
             store.write_completion_event(CompletionEvent(
                 day=date(2097, 12, 31),
                 vocab=VocabProgress(delivered_words=tuple(word for _, word in picked)),

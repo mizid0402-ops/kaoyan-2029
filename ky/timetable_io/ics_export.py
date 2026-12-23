@@ -15,7 +15,7 @@ from pathlib import Path
 from icalendar import Calendar, Event
 
 from ky.models import ContractError, load_config
-from ky.planner.port import canonical_json_bytes
+from ky.file_io.canonical_json import canonical_json_bytes
 from ky.timetable_io.preview import base_resolver
 from ky.timetable import timetable_for_workspace
 from ky.timetable_io import check_isolated_path, inspect_isolation

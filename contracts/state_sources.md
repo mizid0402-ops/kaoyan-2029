@@ -1,12 +1,13 @@
-# State source read ports (M13 / M26)
+# State source read ports (M61 / M65 / M11 / M26)
 
 These ports provide parsed learning state together with SHA-256 digests of the exact bytes used
 to parse each registered source file. M15 may consume these interfaces without parsing state YAML
 or reopening a file to calculate its digest.
 
-## M13 day plans and recorded events
+## M61 day plans and recorded events
 
-`DayPlanStore.read_state_sources() -> DayPlanStateSources` returns a frozen result with:
+`ky/learning_state/plan_sources.py` implements
+`read_plan_state_sources(root) -> DayPlanStateSources`. The frozen result contains:
 
 - `plans: tuple[DayPlanRecord, ...]`, ordered by plan date. Each record contains `plan: DayPlan`,
   `version: int`, `actor: str`, and `input_hash: str | None`. Only the version named by each
@@ -24,9 +25,12 @@ or reopening a file to calculate its digest.
 An absent store root returns empty tuples and empty `sources`. A month manifest is read once per
 call. A current plan whose bytes do not match its manifest digest raises `StorageError`; malformed
 or misplaced event files also fail with the existing storage contract errors. Every digest is
-computed from the same byte string passed to that file's parser.
+computed from the same byte string passed to that file's parser. M61 enumerates the files
+once and checks manifest locations, then passes the paths and one source mapping to
+`DayPlanStore.read_plan_sources`, `CompletionStore.read_sources`, and
+`FreezeEventStore.read_sources`, in that order.
 
-## M13 review queue
+## M65 review queue
 
 `ReviewShardStore.read_state_sources() -> ReviewQueueStateSources` returns a frozen result with
 `items: tuple[ReviewItem, ...]`, read-only `sources: Mapping[str, str]`,
@@ -40,9 +44,39 @@ CLI's established optional-queue behavior. An existing invalid manifest, invalid
 digest mismatch raises `StorageError`, as for `load()`. Digests use the exact manifest and shard
 bytes parsed during the call.
 
-## M13 current route
+### M65 conditional single-item write
 
-`RoutePlanStore.read_state_sources() -> RoutePlanReadResult` returns a frozen result with
+`ReviewShardStore.apply_item(after: ReviewItem, *, before: ReviewItem | None,
+completion_ids: Iterable[str] = ()) -> Literal["already", "applied"]` reads the current manifest
+once (absent means empty). It uses the manifest's shard size and bucket count when present.
+It looks for the review ID in all subjects' shards whose bucket and ID range match. Item
+comparisons use the full serialized fields; changing the subject of an existing ID is not allowed.
+
+- If the item matches `after` and every requested completion ID is present, return `already`
+  without writing.
+- If the item matches `before` (`None` means absent) and none of the requested completion IDs are
+  present, insert or replace the item and resplit only that subject/bucket group. Preserve other
+  descriptors unchanged. Publish via the existing temporary shard validation and manifest
+  replacement; the new manifest increments the version and adds the requested IDs to the
+  existing set in the same commit. Return `applied`.
+- Otherwise raise `StorageError` describing the observed state. A schema-1 manifest with any
+  reviewed item is rejected with the same error as `write`; checking this legacy case requires
+  inspecting shards outside the target range as well.
+
+`ReviewShardStore.observe_item(after, *, before, completion_ids=())` uses the same predicates
+without writing, returning `"after"`, `"before"`, or `"other"`, respectively.
+`ky.storage.review_item_target.ReviewItemTarget(store)` adapts these ports to the M64 `Target`
+protocol. Its item shape, also returned by `review_item(after, *, before, completion_ids=())`, is:
+
+```text
+{"target": {"kind": "review_item", "review_id": "…"}, "before": null | <item mapping>,
+ "after": <item mapping>, "completion_ids": [...]}
+```
+
+## M11 current route
+
+`ky/plan_store/route.py` implements `RoutePlanStore.read_state_sources() -> RoutePlanReadResult`,
+which returns a frozen result with
 `route: RoutePlan | None` and a read-only `sources: Mapping[str, str]`. Paths are POSIX and relative
 to the route store root. With a current route, the mapping contains `routes_manifest.yaml` and only
 the current revision file. With no manifest, the route is `None` and `sources` is empty. An existing

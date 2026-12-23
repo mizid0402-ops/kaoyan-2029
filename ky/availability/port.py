@@ -19,7 +19,7 @@ from typing import Literal, Mapping, Protocol
 
 from ky.models import ContractError, load_yaml_text
 from ky.workspace import Workspace
-from ky.storage.atomic import replace_bytes
+from ky.file_io.atomic import replace_bytes
 
 try:
     import yaml

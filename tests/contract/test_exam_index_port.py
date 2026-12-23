@@ -3,23 +3,30 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
+import runpy
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing, contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
+from ky.exam.index_verify import extract_408_answers, verify
 from ky.ledger import load_ledger
-from ky.projection import build_projection
-from ky.workspace import load_workspace
-from tools.verify_408_index import extract_408_answers, verify
+from ky.workspace import WORKSPACE_ENV, load_workspace
 from tests._resources import require_path
 
 ROOT = Path(__file__).resolve().parents[2]
+INDEX_TEMPLATE = Path("data/exam_questions/408_index_2026.json")
+VERIFIER_SCRIPT = Path("tools/verify_408_index.py")
+VERIFIER_BASELINE = "8d474f7351ffbff191bfe9e30ca1c5b5d137cea1"
 
 
 def _source_recovery_hint(resource_id: str, source_url: str | None) -> str:
@@ -72,9 +79,7 @@ def _copy_workspace(workspace_root: Path, *, require_raw: bool = False) -> dict:
         for relative in view["files"].values():
             _copy_file(workspace_root, relative)
 
-    source_index = json.loads(
-        (ROOT / "data/exam_questions/408_index_2026.json").read_text(encoding="utf-8")
-    )
+    source_index = json.loads((ROOT / INDEX_TEMPLATE).read_text(encoding="utf-8"))
     needed = {block["resource_id"] for block in source_index["provenance"].values()}
     ledger_path = workspace_root / reference["ledger"]
     ledger = yaml.safe_load(ledger_path.read_text(encoding="utf-8"))
@@ -172,9 +177,7 @@ def _sync_synthetic_answer_source(
 
 
 def _clone_index(year: int, paper_source: str = "national") -> dict:
-    data = json.loads(
-        (ROOT / "data/exam_questions/408_index_2026.json").read_text(encoding="utf-8")
-    )
+    data = json.loads((ROOT / INDEX_TEMPLATE).read_text(encoding="utf-8"))
     data["exam_year"] = year
     if paper_source != "national":
         data["paper_source"] = paper_source
@@ -209,6 +212,32 @@ def _temporary_workspace(*, require_raw: bool = False):
             item.resource_id: item for item in load_ledger(workspace.ledger)
         }
         yield root, document, registry, workspace, materials
+
+
+@contextmanager
+def _verifier_comparison_workspace():
+    with _temporary_workspace() as (root, document, _, _, materials):
+        valid_path = root / INDEX_TEMPLATE
+        index = json.loads(valid_path.read_text(encoding="utf-8"))
+        materials = _sync_synthetic_answer_source(root, document, index, materials)
+        _write_json(valid_path, index)
+
+        for entry in index["entries"]:
+            entry["unexpected"] = True
+        bad_path = valid_path.with_name("00-invalid-index.json")
+        _write_json(bad_path, index)
+        # Register in reverse filename order to exercise the CLI's sort.
+        registered = [path.relative_to(root).as_posix() for path in (valid_path, bad_path)]
+        document["reference"]["exam_indexes"] = {index["subject_id"]: registered}
+        registry = _write_registry(root, document)
+        yield root, registry, valid_path, bad_path, materials
+
+
+def _write_verifier_script(root: Path, source: bytes) -> Path:
+    path = root / VERIFIER_SCRIPT
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(source)
+    return path
 
 
 def _add_shape(root: Path, document: dict, shape: dict) -> Path:
@@ -337,6 +366,66 @@ def _registered_indexes_with_local_sources(workspace, materials: dict) -> tuple[
 
 
 class ExamIndexPortTests(unittest.TestCase):
+    def _legacy_verifier_source(self) -> bytes:
+        source = subprocess.check_output(
+            ["git", "show", f"{VERIFIER_BASELINE}:{VERIFIER_SCRIPT.as_posix()}"], cwd=ROOT
+        )
+        self.assertIn(b"def verify(", source)
+        self.assertIn(b"def _verify_index_header(", source)
+        return source
+
+    def _run_verifier(self, root: Path, source: bytes, *args: str) -> tuple[int, bytes, bytes]:
+        script = _write_verifier_script(root, source)
+        env = {**os.environ, "PYTHONPATH": str(ROOT)}
+        env.pop(WORKSPACE_ENV, None)
+        before = set(root.rglob("*"))
+        result = subprocess.run(
+            [sys.executable, "-B", str(script), *args],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(set(root.rglob("*")), before)
+        return result.returncode, result.stdout, result.stderr
+
+    def test_verifier_cli_matches_pinned_baseline(self) -> None:
+        legacy = self._legacy_verifier_source()
+        current = (ROOT / VERIFIER_SCRIPT).read_bytes()
+        with _verifier_comparison_workspace() as (root, _, valid_path, bad_path, _):
+            invalid_registry = root / "invalid.workspace.yaml"
+            invalid_registry.write_text("{}\n", encoding="utf-8")
+            cases = (
+                ("valid index", (str(valid_path),), 0),
+                ("invalid index", (str(bad_path),), 1),
+                ("invalid workspace", ("--workspace", str(invalid_registry)), 2),
+                ("registered indexes", (), 1),
+            )
+            for label, args, expected_code in cases:
+                with self.subTest(case=label):
+                    old_result = self._run_verifier(root, legacy, *args)
+                    new_result = self._run_verifier(root, current, *args)
+                    self.assertEqual(new_result, old_result)
+                    code, stdout, stderr = new_result
+                    self.assertEqual(code, expected_code, (stdout, stderr))
+                    if label == "invalid index":
+                        self.assertEqual(stdout.count(b"\n   - "), 12)
+                    if label == "registered indexes":
+                        self.assertTrue(stdout.startswith(bad_path.name.encode() + b": FAIL ("))
+                        self.assertIn(valid_path.name.encode() + b": OK", stdout)
+
+    def test_verify_matches_pinned_baseline(self) -> None:
+        legacy = self._legacy_verifier_source()
+        with _verifier_comparison_workspace() as (root, registry, _, bad_path, materials):
+            script = _write_verifier_script(root, legacy)
+            # The old script inserts its fixture root at the front of sys.path.
+            with patch.object(sys, "path", sys.path.copy()):
+                legacy_verify = runpy.run_path(str(script))["verify"]
+            workspace = load_workspace(registry)
+            old_problems = legacy_verify(bad_path, workspace, materials)
+            self.assertGreater(len(old_problems), 12)
+            self.assertEqual(verify(bad_path, workspace, materials), old_problems)
+
     def test_real_raw_page_verifies_when_available(self) -> None:
         workspace = load_workspace(ROOT / "kaoyan.workspace.yaml")
         materials = {item.resource_id: item for item in load_ledger(workspace.ledger)}
@@ -374,18 +463,6 @@ class ExamIndexPortTests(unittest.TestCase):
             workspace = load_workspace(registry)
             self.assertEqual(verify(index_path, workspace, materials), [])
 
-            projection_path = root / "data/projections/wp-h3.sqlite"
-            build_projection(workspace, projection_path)
-            with closing(sqlite3.connect(projection_path)) as connection:
-                rows = connection.execute(
-                    "SELECT question_id FROM exam_questions WHERE exam_year = ?",
-                    (new_index["exam_year"],),
-                ).fetchall()
-            self.assertEqual(
-                {row[0] for row in rows},
-                {entry["question_id"] for entry in new_index["entries"]},
-            )
-
     def test_custom_paper_source_is_required_in_question_ids(self) -> None:
         with _temporary_workspace() as (root, document, _, workspace, materials):
             valid_path, valid_index = _xidian_paper(root, document)
@@ -411,18 +488,7 @@ class ExamIndexPortTests(unittest.TestCase):
             )
             registry = _write_registry(root, document)
             workspace = load_workspace(registry)
-            projection_path = root / "data/projections/xidian.sqlite"
-            build_projection(workspace, projection_path)
-            prefix = valid_index["entries"][0]["question_id"].rsplit("-", 1)[0] + "-"
-            with closing(sqlite3.connect(projection_path)) as connection:
-                rows = connection.execute(
-                    "SELECT question_id FROM exam_questions WHERE question_id LIKE ?",
-                    (prefix + "%",),
-                ).fetchall()
-            self.assertEqual(
-                {row[0] for row in rows},
-                {entry["question_id"] for entry in valid_index["entries"]},
-            )
+            self.assertEqual(verify(valid_path, workspace, materials), [])
 
     def test_cs408_choice_answer_rejects_e(self) -> None:
         with _temporary_workspace() as (root, _, _, workspace, materials):

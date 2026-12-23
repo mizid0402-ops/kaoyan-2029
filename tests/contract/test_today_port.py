@@ -8,7 +8,9 @@ import os
 import copy
 import contextlib
 import io
+import json
 import shutil
+import sys
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,19 +22,27 @@ from ky.availability import (
 from ky.models import ContractError, ReviewItem, ReviewSchedule, load_config
 from ky.mastery import item_level
 from ky.knowledge import load_knowledge_points
-from ky.today import today_view_hash
+from ky.today import MissingQuestion, ReadyQuestion, pick_review_questions, today_view_hash
 from ky.today import advance_recorded_day, load_queue_view, load_today, record_day
-from ky.today.compute import calculate_preflight
-from ky.today.questions import load_review_question_sources
+from ky.today.compute import build_review_questions, calculate_preflight
+from ky.today.questions import load_review_question_sources, review_question_records
 from ky.today.record import RecordPipelineError
+from ky.models import validate_config
+from ky.review.check_questions import load_check_question_sources
+from ky.question_bank import (
+    DIFFICULTIES, append_question, load_question_bank, question_ref, retire_question,
+)
+from ky.schedule.completion import CompletionEvent, ReviewCompletion
 from ky.storage.review_shards import ReviewShardStore
 from ky.pacing.port import (
     load_pacing_report_state, load_settings, settings_for_workspace,
 )
-from ky.storage.day_plan_store import DayPlanStore
+from ky.freeze.event_store import FreezeEventStore
+from ky.learning_state.plan_sources import read_plan_state_sources
+from ky.schedule.completion_store import CompletionStore
 from ky.schedule.review_clip import ClipResult
 from ky.schedule.planning import Phase, RoutePlan
-from ky.storage.route_store import RoutePlanStore
+from ky.plan_store.route import RoutePlanStore
 from ky.timetable import timetable_for_workspace
 from ky.workspace import WORKSPACE_FILENAME, load_workspace
 from tests._baseline_harness import (
@@ -40,6 +50,7 @@ from tests._baseline_harness import (
     compare_results,
     compare_runs,
     fixed_source,
+    load_isolated,
     output_tree,
 )
 import yaml
@@ -191,9 +202,9 @@ class TodayPortContractTests(unittest.TestCase):
              patch("ky.today.port.ReviewShardStore.read_state_sources",
                    autospec=True,
                    side_effect=ReviewShardStore.read_state_sources) as queue_reader, \
-             patch("ky.today.port.DayPlanStore.read_state_sources",
+             patch("ky.today.port.read_plan_state_sources",
                    autospec=True,
-                   side_effect=DayPlanStore.read_state_sources) as plans_reader, \
+                   side_effect=read_plan_state_sources) as plans_reader, \
              patch("ky.today.port.RoutePlanStore.current",
                    autospec=True,
                    side_effect=RoutePlanStore.current) as route_reader, \
@@ -315,6 +326,48 @@ class TodayPortContractTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ContractError) as caught:
                 load_queue_view(workspace_arg, day_arg)
             self.assertEqual(caught.exception.path, path)
+
+    def test_load_queue_view_attaches_selected_question_records_once(self) -> None:
+        from ky.question_bank import append_question, load_question_bank
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace = self._workspace_with_reviews(root)
+            registry_path = root / WORKSPACE_FILENAME
+            raw = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
+            raw["state"]["question_bank"] = "state/question_bank"
+            registry_path.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+            workspace = load_workspace(registry_path)
+            day = date(2026, 9, 12)
+            with patch("ky.question_bank.load_question_bank") as bank_reader:
+                summary = load_queue_view(workspace, day)
+            bank_reader.assert_not_called()
+            point = summary["selected"][0]["knowledge_point_id"]
+            question = {
+                "schema_version": 1, "id": f"qb-{point}-01",
+                "knowledge_point_id": point, "difficulty": "basic", "basis": "syllabus",
+                "based_on": [], "stem": "核对这个已学概念。", "answer": "核对答案",
+                "validation": "guided", "created_by": "ai:test", "created_on": day.isoformat(),
+            }
+            append_question(workspace.write_target("state.question_bank"), question)
+            before = output_tree(root)
+            original_read = ReviewShardStore.read_state_sources
+            with patch("ky.today.port.ReviewShardStore.read_state_sources", autospec=True,
+                       side_effect=original_read) as queue_reader, \
+                 patch("ky.question_bank.load_question_bank",
+                       wraps=load_question_bank) as bank_reader:
+                expanded = load_queue_view(workspace, day, include_questions=True)
+            self.assertEqual(queue_reader.call_count, 1)
+            self.assertEqual(bank_reader.call_count, 1)
+            today = load_today(workspace, day)
+            self.assertEqual([row["review"] for row in expanded["selected"]], today["reviews"])
+            for row in expanded["selected"]:
+                row.pop("review")
+            self.assertEqual(expanded, summary)
+            self.assertEqual(output_tree(root), before)
+            with self.assertRaises(ContractError) as caught:
+                load_queue_view(workspace, day, include_questions="yes")
+            self.assertEqual(caught.exception.path, "include_questions")
 
     def test_load_queue_view_uses_five_m9_buckets_and_matches_today(self) -> None:
         # sol 293 R3: bind every bucket minute to the M9 ClipResult.
@@ -473,7 +526,7 @@ class TodayPortContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             workspace = self._workspace(Path(temporary))
             day = date(2026, 10, 2)
-            DayPlanStore(workspace.write_target("state.plans")).write_freeze_record(
+            FreezeEventStore(workspace.write_target("state.plans")).write_freeze_record(
                 day, {"latched": True},
             )
             view = load_today(workspace, day)
@@ -570,7 +623,7 @@ class TodayPortContractTests(unittest.TestCase):
                     record_day(workspace, day, {review_id: "correct"}, study_minutes=None,
                                expected_view_hash=view["view_hash"])
             self.assertEqual(raised.exception.stage, "event_written")
-            store = DayPlanStore(workspace.write_target("state.plans"))
+            store = CompletionStore(workspace.write_target("state.plans"))
             self.assertIsNotNone(store.load_completion_event(day))
             pending_view = load_today(workspace, day)
             self.assertIsNotNone(pending_view["recorded"])
@@ -593,7 +646,7 @@ class TodayPortContractTests(unittest.TestCase):
             view = load_today(workspace, day)
             from ky.today.record import record_loaded_event as run_loaded
 
-            with patch.object(DayPlanStore, "write_completion_event",
+            with patch.object(CompletionStore, "write_completion_event",
                               side_effect=OSError("injected completion IO failure")):
                 with self.assertRaises(RecordPipelineError) as raised:
                     record_day(workspace, day, {}, study_minutes=5,
@@ -620,7 +673,7 @@ class TodayPortContractTests(unittest.TestCase):
                     record_day(workspace, day, {review_id: "correct"}, study_minutes=None,
                                expected_view_hash=view["view_hash"])
             self.assertEqual(raised.exception.stage, "event_written")
-            self.assertIsNotNone(DayPlanStore(
+            self.assertIsNotNone(CompletionStore(
                 workspace.write_target("state.plans")
             ).load_completion_event(day))
 
@@ -648,15 +701,15 @@ class TodayPortContractTests(unittest.TestCase):
             day = date(2026, 10, 2)
             view = load_today(workspace, day)
             self.assertIsNotNone(view["preflight"].get("freeze"))
-            with patch.object(DayPlanStore, "write_completion_event",
+            with patch.object(CompletionStore, "write_completion_event",
                               side_effect=OSError("injected event write failure")):
                 with self.assertRaises(RecordPipelineError) as raised:
                     record_day(workspace, day, {}, study_minutes=5,
                                expected_view_hash=view["view_hash"])
             self.assertEqual(raised.exception.stage, "freeze_written")
-            plans = DayPlanStore(workspace.write_target("state.plans"))
+            plans = FreezeEventStore(workspace.write_target("state.plans"))
             self.assertTrue(plans.freeze_events())
-            self.assertIsNone(plans.load_completion_event(day))
+            self.assertIsNone(CompletionStore(plans.root).load_completion_event(day))
             refreshed = load_today(workspace, day)
             record_day(workspace, day, {}, study_minutes=5,
                        expected_view_hash=refreshed["view_hash"])
@@ -810,7 +863,7 @@ class TodayPortContractTests(unittest.TestCase):
             frozen_workspace = load_workspace(
                 frozen_seed / WORKSPACE_FILENAME
             )
-            DayPlanStore(frozen_workspace.write_target("state.plans")).write_freeze_record(
+            FreezeEventStore(frozen_workspace.write_target("state.plans")).write_freeze_record(
                 date(2026, 9, 12), {"latched": True},
             )
 
@@ -975,7 +1028,11 @@ class TodayPortContractTests(unittest.TestCase):
             }, sort_keys=False), encoding="utf-8")
             sitecustomize = seed / "sitecustomize.py"
             sitecustomize.write_text(
-                "import ky.storage.day_plan_store as store\n"
+                "from importlib.util import find_spec\n"
+                "if find_spec('ky.schedule.queue_advance'):\n"
+                "    import ky.schedule.queue_advance as store\n"
+                "else:\n"
+                "    import ky.storage.day_plan_store as store\n"
                 "from ky.models import ContractError\n"
                 "def fail_advance(*args, **kwargs):\n"
                 "    raise ContractError('injected queue failure', 'review_queue')\n"
@@ -1037,7 +1094,7 @@ class TodayPortContractTests(unittest.TestCase):
                 "study_minutes": 5,
             }, sort_keys=False), encoding="utf-8")
             (seed / "sitecustomize.py").write_text(
-                "import ky.storage.day_plan_store as store\n"
+                "import ky.schedule.queue_advance as store\n"
                 "from ky.models import ContractError\n"
                 "def fail_advance(*args, **kwargs):\n"
                 "    raise ContractError('injected queue failure', 'review_queue')\n"
@@ -1070,6 +1127,522 @@ class TodayPortContractTests(unittest.TestCase):
                 self.assertIn(str(path), recovery)
             self.assertIn("--workspace", recovery)
             self.assertIn(str(runtime / WORKSPACE_FILENAME), recovery)
+
+
+# Last commit before M50-A1: today/questions.py has no by-round picking (AGENTS.md 12a).
+ROUND_QUESTIONS_BASELINE = "3ec1b7b88d51c28e6bb239872a977dc69052a2ff"
+ROUND_PARENT = "math1.demo.chapter"
+ROUND_POINT = f"{ROUND_PARENT}.item"
+ROUND_TODAY = date(2026, 10, 1)
+
+
+def _round_item(review_id: str, repetitions: int = 1) -> ReviewItem:
+    return ReviewItem(
+        review_id, 1, "math1", ROUND_POINT, "演示条目", "concept", "queued", 5,
+        date(2026, 9, 1), ROUND_TODAY, None,
+        ReviewSchedule("fixed_bootstrap", 1, 4, 2.5, repetitions, 0), 0, None,
+    )
+
+
+def _round_done(offset: int, review_id: str, *, check: str = "recall_vs_notes",
+                outcome: str = "correct", ref: str | None = None) -> CompletionEvent:
+    day = date(2026, 9, 10) + (date(2026, 9, 11) - date(2026, 9, 10)) * offset
+    return CompletionEvent(day, (ReviewCompletion(
+        review_id, day, check=check, outcome=outcome, question_ref=ref,
+    ),))
+
+
+class RoundQuestionTests(unittest.TestCase):
+    """M50-A1: ``question_levels.enabled`` picks review questions by review round."""
+
+    RID = "round-item"
+
+    def _make(self, root: Path, *, enabled: bool, with_bank: bool = True,
+              question_source: str = "full_exam"):
+        """A workspace with one math1 tree, a past-question index and a question bank."""
+        root.mkdir(parents=True, exist_ok=True)
+        document = yaml.safe_load(
+            (ROOT / "tests/fixtures/config/config-minimal.yaml").read_text(encoding="utf-8"))
+        if enabled:
+            document["question_levels"] = {"enabled": True}
+        (root / "config.yaml").write_text(
+            yaml.safe_dump(document, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        node = {"schema_version": 1, "title": "x", "status": "raw", "source_kind": "manual",
+                "sources": [{"path": "synthetic.pdf", "sha256": "0" * 64,
+                             "locator": {"page": 1}}]}
+        (root / "trees").mkdir()
+        (root / "trees/math1.yaml").write_text(yaml.safe_dump([
+            {**node, "knowledge_point_id": ROUND_PARENT, "scope": "chapter"},
+            {**node, "knowledge_point_id": ROUND_POINT, "scope": "item"},
+        ], allow_unicode=True, sort_keys=False), encoding="utf-8")
+        entries = [
+            {"question_id": f"math1-2025-0{number}", "subject_id": "math1",
+             "exam_year": 2025, "number": number,
+             "knowledge_point_weights": {ROUND_POINT: 1.0}, "locator": {"page": number}}
+            for number in (1, 2)
+        ]
+        (root / "indexes").mkdir()
+        (root / "indexes/questions.json").write_text(
+            json.dumps({"entries": entries}), encoding="utf-8")
+        (root / "data").mkdir()
+        (root / "data/weights.json").write_text(json.dumps({"per_question": {}}),
+                                                encoding="utf-8")
+        state = {"review_queue": "state/review_queue", "plans": "state/plans"}
+        if with_bank:
+            state["question_bank"] = "state/question_bank"
+        registry = {
+            "schema_version": 2,
+            "subjects": {item["subject_id"]: {"name": item["display_name"],
+                                              "tree_grammar": "flat",
+                                              "question_source": question_source}
+                         for item in document["subjects"]},
+            "reference": {"knowledge_trees": {"math1": "trees/math1.yaml"},
+                          "exam_indexes": {"math1": ["indexes/questions.json"]},
+                          "paper_shapes": {}, "topic_weights": "data/weights.json",
+                          "weight_batches": "data/batches.yaml",
+                          "vocabulary_db": "data/vocab.sqlite", "ledger": "data/ledger.yaml"},
+            "supplementary": {}, "materials": {"raw_root": "data/raw"}, "products": {},
+            "settings": {"exam_config": "config.yaml"}, "state": state,
+            "staging": "staging", "projection": "data/projection.sqlite",
+        }
+        path = root / WORKSPACE_FILENAME
+        path.write_text(yaml.safe_dump(registry, allow_unicode=True, sort_keys=False),
+                        encoding="utf-8")
+        return load_workspace(path), path
+
+    def _fixture(self, *, enabled: bool = True, with_bank: bool = True,
+                 question_source: str = "full_exam"):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        workspace, path = self._make(Path(temporary.name), enabled=enabled,
+                                     with_bank=with_bank, question_source=question_source)
+        return workspace, path
+
+    def _add(self, workspace, sequence: int, level: str, point: str = ROUND_POINT,
+             **fields) -> str:
+        question_id = f"qb-{point}-{sequence:02d}"
+        append_question(workspace.write_target("state.question_bank"), {
+            "schema_version": 1, "id": question_id, "knowledge_point_id": point,
+            "difficulty": level, "basis": "syllabus", "based_on": [], "stem": f"题 {sequence}",
+            "answer": "答案", "validation": "guided", "created_by": "ai:test",
+            "created_on": "2026-10-01", **fields,
+        })
+        return question_id
+
+    def _records(self, workspace, items, completions, *, enabled: bool = True):
+        document = yaml.safe_load(workspace.require("settings.exam_config").read_text(
+            encoding="utf-8"))
+        document.pop("question_levels", None)
+        if enabled:
+            document["question_levels"] = {"enabled": True}
+        config = validate_config(document)
+        store = FreezeEventStore(workspace.write_target("state.plans"))
+        sources = load_review_question_sources(
+            workspace, items, completions, config=config, plan_store=store)
+        bank_path = (workspace.write_target("state.question_bank")
+                     if workspace.question_bank is not None else None)
+        bank = load_question_bank(bank_path) if bank_path is not None else ()
+        return review_question_records(items, bank_path, bank, completions, sources,
+                                       sources["outlines"])
+
+    def _one(self, workspace, completions, *, repetitions: int = 1, enabled: bool = True):
+        records = self._records(workspace, [_round_item(self.RID, repetitions)], completions,
+                                enabled=enabled)
+        return records[0]
+
+    def _completions(self, count: int, **kwargs):
+        return [_round_done(offset, self.RID, **kwargs) for offset in range(count)]
+
+    def test_legacy_build_matches_8d9f6f6_bytes(self) -> None:
+        old_compute = fixed_source(
+            ROOT, "8d9f6f6", "ky/today/compute.py",
+            lambda raw: b"def build_review_questions(" in raw
+            and b"def pick_review_questions(" not in raw,
+        )
+        old_questions = fixed_source(
+            ROOT, "8d9f6f6", "ky/today/questions.py",
+            lambda raw: b"def _round_question_record(" in raw and b"class ReadyQuestion" not in raw,
+        )
+        compute = load_isolated(old_compute, "today_compute")
+        self.addCleanup(sys.modules.pop, compute.__name__, None)
+        questions = load_isolated(old_questions, "today_questions")
+        self.addCleanup(sys.modules.pop, questions.__name__, None)
+        for enabled, with_bank, bank_state in (
+            (False, False, None), (False, True, "ready"), (True, True, "empty"),
+            (True, True, "retired"),
+        ):
+            with self.subTest(enabled=enabled, with_bank=with_bank, bank_state=bank_state):
+                ws, _ = self._fixture(enabled=enabled, with_bank=with_bank)
+                self._assert_legacy_build(ws, bank_state, compute, questions)
+
+    def _assert_legacy_build(self, ws, bank_state, compute, questions):
+        bank_path = ws.question_bank
+        if bank_state in ("ready", "retired"):
+            qid = self._add(ws, 1, "basic")
+            if bank_state == "retired":
+                retire_question(bank_path, qid, "retired", ROUND_TODAY.isoformat())
+        items = (_round_item("first"), _round_item(self.RID))
+        completions = self._completions(3, check="exercise") if bank_state != "retired" else []
+        config = load_config(ws.require("settings.exam_config"))
+        args = (ws, items, bank_path, None, completions)
+        actual = build_review_questions(*args, config=config)
+        with patch.multiple(
+            "ky.today.questions",
+            load_review_question_sources=questions.load_review_question_sources,
+            review_question_records=questions.review_question_records,
+        ):
+            expected = compute.build_review_questions(*args, config=config)
+        self.assertEqual(json.dumps(actual, ensure_ascii=False).encode("utf-8"),
+                         json.dumps(expected, ensure_ascii=False).encode("utf-8"))
+
+    def test_structured_picks_reuse_rounds_and_include_past_question_type(self) -> None:
+        ws, _ = self._fixture()
+        question_id = self._add(ws, 1, "basic", choices=["A", "B"])
+        past, first = _round_item(self.RID), _round_item("first")
+        index, = ws.exam_indexes[past.subject_id]
+        index_doc = json.loads(index.read_bytes())
+        for entry in index_doc["entries"]:
+            entry["question_type"] = "comprehensive_application"
+        index.write_bytes(json.dumps(index_doc).encode("utf-8"))
+        history = CompletionStore(ws.write_target("state.plans"))
+        for event in self._completions(len(DIFFICULTIES), check="exercise"):
+            history.write_completion_event(event)
+        picks = pick_review_questions(ws, (past, first), day=ROUND_TODAY)
+        self.assertEqual(tuple(pick.review_id for pick in picks), (past.review_id, first.review_id))
+        exam, adapted = picks
+        self.assertIsInstance(exam, ReadyQuestion)
+        self.assertEqual(exam.check, "past_question")
+        entry = next(row for row in index_doc["entries"] if row["question_id"] == exam.question_ref)
+        self.assertEqual(exam.display,
+                         {key: entry[key] for key in ("exam_year", "number", "locator")})
+        self.assertEqual(exam.question_type, entry["question_type"])
+        self.assertIsInstance(adapted, ReadyQuestion)
+        self.assertEqual(adapted.check, "exercise")
+        self.assertEqual(adapted.question_ref, question_ref(question_id))
+        self.assertEqual(adapted.question_type, "single_choice")
+        self.assertEqual(adapted.display["choices"], ["A", "B"])
+        self.assertIsNone(adapted.estimated_minutes)
+
+    def test_structured_picks_exclude_a_question_used_in_pending_history(self) -> None:
+        ws, _ = self._fixture()
+        first = self._add(ws, 1, "basic")
+        second = self._add(ws, 2, "basic")
+        item = _round_item(self.RID)
+        pick, = pick_review_questions(ws, (item,), day=ROUND_TODAY)
+        self.assertEqual(pick.question_ref, question_ref(first))
+        event = _round_done(0, self.RID, check="exercise", ref=pick.question_ref)
+        pending_pick, = pick_review_questions(ws, (item,), day=ROUND_TODAY, pending=(event,))
+        self.assertEqual(pending_pick.question_ref, question_ref(second))
+        self.assertIsNone(CompletionStore(ws.plans).load_completion_event(event.day))
+
+    def test_structured_picks_report_unreadable_knowledge_tree_with_its_path(self) -> None:
+        ws, _ = self._fixture()
+        item = _round_item(self.RID)
+        path = ws.require(f"reference.knowledge_trees.{item.subject_id}")
+        with patch.object(Path, "read_bytes", side_effect=PermissionError("denied")), \
+                self.assertRaises(ContractError) as caught:
+            pick_review_questions(ws, (item,), day=ROUND_TODAY)
+        self.assertEqual(caught.exception.path, path.as_posix())
+
+    def test_structured_picks_report_unreadable_history_with_its_path(self) -> None:
+        ws, _ = self._fixture()
+        broken = PermissionError(13, "denied", "completion-file")
+        with patch.object(CompletionStore, "read_sources", side_effect=broken), \
+                self.assertRaises(ContractError) as caught:
+            pick_review_questions(ws, (_round_item(self.RID),), day=ROUND_TODAY)
+        self.assertEqual(caught.exception.path, "completion-file")
+        self.assertIs(caught.exception.__cause__, broken)
+
+    def test_structured_picks_name_history_directory_when_read_error_has_no_filename(self):
+        ws, _ = self._fixture()
+        broken = OSError(5, "disk read failed")
+        with patch.object(CompletionStore, "read_sources", side_effect=broken), \
+                self.assertRaises(ContractError) as caught:
+            pick_review_questions(ws, (_round_item(self.RID),), day=ROUND_TODAY)
+        self.assertEqual(caught.exception.path, str(ws.write_target("state.plans")))
+        self.assertIs(caught.exception.__cause__, broken)
+
+    def test_structured_missing_reasons_and_legacy_learned_question(self) -> None:
+        item = _round_item(self.RID)
+        for with_bank, reason in ((False, "no_bank"), (True, "no_question")):
+            with self.subTest(reason=reason):
+                ws, _ = self._fixture(enabled=False, with_bank=with_bank)
+                self.assertEqual(pick_review_questions(ws, (item,), day=ROUND_TODAY),
+                                 (MissingQuestion(item.review_id, reason),))
+        ws, _ = self._fixture(enabled=False)
+        qid = self._add(ws, 1, "basic")
+        pick, = pick_review_questions(ws, (item,), day=ROUND_TODAY)
+        self.assertIsInstance(pick, ReadyQuestion)
+        self.assertEqual(pick.question_ref, question_ref(qid))
+        self.assertIsNone(pick.question_type)
+        retire_question(ws.question_bank, qid, "retired", ROUND_TODAY.isoformat())
+        self.assertEqual(pick_review_questions(ws, (item,), day=ROUND_TODAY),
+                         (MissingQuestion(item.review_id, "all_retired"),))
+
+    def test_rounds_one_to_three_pick_basic_intermediate_advanced(self) -> None:
+        workspace, _ = self._fixture()
+        ids = {level: self._add(workspace, number, level)
+               for number, level in enumerate(DIFFICULTIES, start=1)}
+        for round_number, level in enumerate(DIFFICULTIES, start=1):
+            with self.subTest(round=round_number):
+                record = self._one(workspace, self._completions(round_number - 1))
+                self.assertEqual(record["round"], round_number)
+                self.assertEqual(record["question"]["difficulty"], level)
+                self.assertEqual(record["question_level"], "adapted")
+                self.assertEqual(record["check"], "exercise")
+                self.assertEqual(record["question_ref"], question_ref(ids[level]))
+
+    def test_missing_target_level_falls_back_to_a_lower_level_never_a_higher_one(self) -> None:
+        workspace, _ = self._fixture()
+        self._add(workspace, 1, "intermediate")
+        self._add(workspace, 2, "advanced")
+        record = self._one(workspace, [])
+        self.assertEqual(record["round"], 1)
+        self.assertEqual(record["status"], "缺改编题：先生成")
+        self.assertIn(ROUND_POINT, record["generation_command"])
+        self.assertNotIn("question_ref", record)
+        self.assertEqual(self._one(workspace, self._completions(1))["question"]["difficulty"],
+                         "intermediate")
+        self.assertEqual(self._one(workspace, self._completions(2))["question"]["difficulty"],
+                         "advanced")
+
+        workspace, _ = self._fixture()
+        basic = self._add(workspace, 1, "basic")
+        self._add(workspace, 2, "advanced")
+        record = self._one(workspace, self._completions(1))
+        self.assertEqual(record["question_ref"], question_ref(basic))
+
+    def test_a_question_the_item_already_used_is_not_offered_again(self) -> None:
+        workspace, _ = self._fixture()
+        first = self._add(workspace, 1, "basic")
+        # Round 1 again after a reset (wrong answer), with the first question used.
+        completions = [
+            _round_done(0, self.RID, check="exercise", ref=question_ref(first)),
+            _round_done(1, self.RID, check="exercise", outcome="incorrect"),
+        ]
+        record = self._one(workspace, completions)
+        self.assertEqual(record["round"], 1)
+        self.assertEqual(record["status"], "缺改编题：先生成")
+        # The old rule recycles the least recently used question; the new one does not.
+        old_rule = self._one(workspace, completions, enabled=False)
+        self.assertEqual(old_rule["question_ref"], question_ref(first))
+        second = self._add(workspace, 2, "basic")
+        self.assertEqual(self._one(workspace, completions)["question_ref"],
+                         question_ref(second))
+
+    def test_another_items_use_does_not_exclude_a_question(self) -> None:
+        workspace, _ = self._fixture()
+        only = self._add(workspace, 1, "basic")
+        completions = [_round_done(0, "someone-else", check="exercise", ref=question_ref(only))]
+        self.assertEqual(self._one(workspace, completions)["question_ref"], question_ref(only))
+
+    def test_all_questions_retired_gets_the_generate_status_with_suffix(self) -> None:
+        workspace, _ = self._fixture()
+        question_id = self._add(workspace, 1, "basic")
+        retire_question(workspace.write_target("state.question_bank"), question_id, "错",
+                        "2026-10-01")
+        record = self._one(workspace, [])
+        self.assertEqual(record["status"], "缺改编题：先生成（该点改编题已全部停用）")
+        self.assertIn("generation_command", record)
+
+    def test_round_four_gives_unused_past_questions_then_adapted_deepest_first(self) -> None:
+        workspace, _ = self._fixture()
+        past_ids = ["math1-2025-01", "math1-2025-02"]
+        adapted = {level: self._add(workspace, number, level)
+                   for number, level in enumerate(DIFFICULTIES, start=1)}
+        done = self._completions(3, check="exercise")
+        first = self._one(workspace, done)
+        self.assertEqual(first["round"], 4)
+        self.assertEqual((first["question_level"], first["check"]), ("past_question",
+                                                                      "past_question"))
+        self.assertIn(first["question_ref"], past_ids)
+        used = [_round_done(5, self.RID, check="past_question", ref=first["question_ref"])]
+        second = self._one(workspace, [*done, *used])
+        self.assertEqual(second["round"], 5)
+        self.assertIn(second["question_ref"], set(past_ids) - {first["question_ref"]})
+        used.append(_round_done(6, self.RID, check="past_question",
+                                ref=second["question_ref"]))
+        third = self._one(workspace, [*done, *used])
+        self.assertEqual(third["question_level"], "adapted")
+        self.assertEqual(third["question_ref"], question_ref(adapted["advanced"]))
+        for level in ("advanced", "intermediate"):
+            used.append(_round_done(7 if level == "advanced" else 8, self.RID,
+                                    check="exercise", ref=question_ref(adapted[level])))
+        fourth = self._one(workspace, [*done, *used])
+        self.assertEqual(fourth["question_ref"], question_ref(adapted["basic"]))
+        used.append(_round_done(9, self.RID, check="exercise",
+                                ref=question_ref(adapted["basic"])))
+        spent = self._one(workspace, [*done, *used])
+        self.assertEqual(spent["status"], "缺改编题：先生成")
+        self.assertIn(ROUND_POINT, spent["generation_command"])
+
+    def test_textbook_only_round_five_uses_adapted_question(self) -> None:
+        workspace, _ = self._fixture(question_source="textbook_only")
+        adapted = self._add(workspace, 1, "advanced")
+        record = self._one(workspace, self._completions(4, check="exercise"))
+        self.assertEqual(record["question_level"], "adapted")
+        self.assertEqual(record["question_ref"], question_ref(adapted))
+
+    def test_round_four_with_nothing_left_notes_retired_bank_and_unregistered_bank(self) -> None:
+        workspace, _ = self._fixture()
+        question_id = self._add(workspace, 1, "basic")
+        retire_question(workspace.write_target("state.question_bank"), question_id, "错",
+                        "2026-10-01")
+        past_used = [_round_done(0, self.RID, check="past_question", ref="math1-2025-01"),
+                     _round_done(1, self.RID, check="past_question", ref="math1-2025-02"),
+                     _round_done(2, self.RID, check="exercise")]
+        record = self._one(workspace, past_used)
+        self.assertEqual(record["round"], 4)
+        self.assertEqual(record["status"], "缺改编题：先生成（该点改编题已全部停用）")
+        self.assertIn(ROUND_POINT, record["generation_command"])
+        workspace, _ = self._fixture(with_bank=False)
+        record = self._one(workspace, past_used)
+        self.assertEqual(record["status"], "未登记题库")
+        record = self._one(workspace, [])
+        self.assertEqual(record["status"], "未登记题库")
+        self.assertIn("generation_command", record)
+
+    def test_repetitions_zero_item_is_round_one_whatever_the_history(self) -> None:
+        workspace, _ = self._fixture()
+        self._add(workspace, 1, "basic")
+        self._add(workspace, 2, "intermediate")
+        record = self._one(workspace, self._completions(1), repetitions=0)
+        self.assertEqual(record["round"], 1)
+        self.assertEqual(record["question"]["difficulty"], "basic")
+
+    def test_resume_reset_sends_the_item_back_to_round_one(self) -> None:
+        workspace, _ = self._fixture()
+        self._add(workspace, 1, "basic")
+        self._add(workspace, 2, "intermediate")
+        completions = self._completions(1)
+        self.assertEqual(self._one(workspace, completions)["round"], 2)
+        store = FreezeEventStore(workspace.write_target("state.plans"))
+        store.write_resume_record(date(2026, 9, 20), {"items": [{
+            "review_id": self.RID, "tier": "possible_forgetting",
+            "old_due_date": "2026-09-01", "new_due_date": "2026-09-21",
+            "reset_for_relearning": True,
+        }]})
+        record = self._one(workspace, completions)
+        self.assertEqual(record["round"], 1)
+        self.assertEqual(record["question"]["difficulty"], "basic")
+
+    def test_round_field_exists_only_when_enabled(self) -> None:
+        workspace, _ = self._fixture()
+        self._add(workspace, 1, "basic")
+        self.assertIn("round", self._one(workspace, []))
+        self.assertNotIn("round", self._one(workspace, [], enabled=False))
+
+    def test_m24_sources_load_only_for_subjects_with_an_item_at_round_four_or_later(self) -> None:
+        workspace, _ = self._fixture()
+        low = _round_item("low-item")
+        high = _round_item("high-item")
+        completions = [_round_done(offset, "high-item", check="exercise") for offset in range(3)]
+        config = load_config(workspace.require("settings.exam_config"))
+        cases = (([low], ()), ([low, high], ("math1",)), ([high], ("math1",)))
+        for items, subjects in cases:
+            with self.subTest(items=[item.review_id for item in items]), patch(
+                "ky.today.questions.load_check_question_sources",
+                wraps=load_check_question_sources,
+            ) as loader:
+                sources = load_review_question_sources(
+                    workspace, items, completions, config=config,
+                    plan_store=FreezeEventStore(workspace.write_target("state.plans")),
+                )
+            if subjects:
+                loader.assert_called_once_with(workspace, subjects)
+            else:
+                loader.assert_not_called()
+            self.assertEqual(sources["rounds"], {
+                item.review_id: (4 if item.review_id == "high-item" else 1) for item in items})
+
+    def test_rounds_are_computed_once_per_load_and_resets_read_once(self) -> None:
+        workspace, _ = self._fixture()
+        item = _round_item(self.RID)
+        for enabled, expected_reads in ((True, 1), (False, 0)):
+            document = yaml.safe_load(workspace.require("settings.exam_config").read_text(
+                encoding="utf-8"))
+            document.pop("question_levels", None)
+            if enabled:
+                document["question_levels"] = {"enabled": True}
+            store = FreezeEventStore(workspace.write_target("state.plans"))
+            with self.subTest(enabled=enabled), patch.object(
+                FreezeEventStore, "resume_resets", autospec=True,
+                side_effect=FreezeEventStore.resume_resets,
+            ) as reader:
+                sources = load_review_question_sources(
+                    workspace, [item], [], config=validate_config(document), plan_store=store)
+            self.assertEqual(reader.call_count, expected_reads)
+            self.assertEqual("rounds" in sources, enabled)
+
+    def test_disabled_records_equal_the_fixed_baseline_module(self) -> None:
+        from tests._baseline_harness import fixed_source, load_isolated
+
+        source = fixed_source(
+            ROOT, ROUND_QUESTIONS_BASELINE, "ky/today/questions.py",
+            lambda data: b"item_round" not in data and b"def review_question_records" in data,
+        )
+        old = load_isolated(source, "today_questions")
+        for with_bank in (True, False):
+            workspace, _ = self._fixture(enabled=False, with_bank=with_bank)
+            if with_bank:
+                first = self._add(workspace, 1, "basic")
+                self._add(workspace, 2, "intermediate")
+                retired = self._add(workspace, 3, "basic")
+                retire_question(workspace.write_target("state.question_bank"), retired, "错",
+                                "2026-10-01")
+            items = [_round_item("fresh", 0), _round_item("one", 1), _round_item("many", 3)]
+            completions = [
+                _round_done(0, "one", check="exercise",
+                            ref=question_ref(first) if with_bank else None),
+                _round_done(1, "many", check="past_question", ref="math1-2025-01"),
+                _round_done(2, "many", check="past_question", ref="math1-2025-02"),
+            ]
+            bank_path = (workspace.write_target("state.question_bank")
+                         if with_bank else None)
+            bank = load_question_bank(bank_path) if with_bank else ()
+            config = validate_config(yaml.safe_load(
+                workspace.require("settings.exam_config").read_text(encoding="utf-8")))
+            with self.subTest(with_bank=with_bank):
+                old_sources = old.load_review_question_sources(workspace, items, completions)
+                new_sources = load_review_question_sources(
+                    workspace, items, completions, config=config,
+                    plan_store=FreezeEventStore(workspace.write_target("state.plans")),
+                )
+                self.assertEqual(set(old_sources), set(new_sources))
+                for key in ("per_question", "indexes"):
+                    self.assertEqual(old_sources[key], new_sources[key])
+                self.assertEqual(
+                    old.review_question_records(items, bank_path, bank, completions,
+                                                old_sources, old_sources["outlines"]),
+                    review_question_records(items, bank_path, bank, completions,
+                                            new_sources, new_sources["outlines"]),
+                )
+
+    def test_m33_today_and_cli_carry_the_round_only_when_enabled(self) -> None:
+        from ky.__main__ import review_questions_main
+
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                workspace, registry = self._fixture(enabled=enabled)
+                self._add(workspace, 1, "basic")
+                ReviewShardStore(workspace.write_target("state.review_queue")).write(
+                    [_round_item(self.RID)])
+                with patch.object(FreezeEventStore, "resume_resets", autospec=True,
+                                  side_effect=FreezeEventStore.resume_resets) as reader:
+                    view = load_today(workspace, ROUND_TODAY)
+                self.assertEqual(reader.call_count, 1 if enabled else 0)
+                record = view["reviews"][0]
+                self.assertEqual("round" in record, enabled)
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = review_questions_main(
+                        ["--date", ROUND_TODAY.isoformat(), "--workspace", str(registry),
+                         "--json"])
+                self.assertEqual(code, 0)
+                cli_record = json.loads(output.getvalue())["reviews"][0]
+                self.assertEqual(cli_record, record)
+                if enabled:
+                    self.assertEqual(record["round"], 1)
 
 
 if __name__ == "__main__":

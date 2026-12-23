@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 import unittest
 from dataclasses import replace
 from datetime import date, timedelta
@@ -28,8 +29,10 @@ from ky.schedule.budget import allocate_new_content
 from ky.schedule.review_clip import (
     ReviewPolicy,
     preflight_to_mapping,
+    rank_due_reviews,
     select_daily_reviews,
 )
+from tests._baseline_harness import fixed_source, load_isolated
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_SOURCE = ROOT / "tests" / "fixtures" / "config" / "config-minimal.yaml"
@@ -104,6 +107,32 @@ class ReviewClipPortTests(unittest.TestCase):
                 self.assertEqual(caught.exception.path, f"subject_review_quotas.{subject_id}")
 
     # -- selection without quotas ---------------------------------------------
+
+    def test_shared_ranking_preserves_summary_against_8d9f6f6(self) -> None:
+        source = fixed_source(
+            ROOT, "8d9f6f6", "ky/schedule/review_clip.py",
+            lambda raw: b"ranked = sorted(due," in raw and b"def rank_due_reviews(" not in raw,
+        )
+        legacy = load_isolated(source, "review_clip")
+        self.addCleanup(sys.modules.pop, legacy.__name__, None)
+        config = _config(24, 0.5, 1.0)
+        sid = config.active_subjects()[0].subject_id
+        regular = self.item("regular", estimated_minutes=8)
+        urgent = self.item("urgent", overdue=ReviewPolicy().urgent_overdue_days,
+                           estimated_minutes=9)
+        small = self.item("small", estimated_minutes=3)
+        ahead = self.item("future", overdue=-1)
+        scheduled = self.item("scheduled", state="scheduled")
+        items = (small, ahead, regular, scheduled, urgent)
+        usage = {sid: 11}
+        self.assertEqual(rank_due_reviews(config, items, DAY, seven_day_usage=usage),
+                         (urgent, regular, small))
+        for quotas in (None, {sid: 6}):
+            with self.subTest(quotas=quotas):
+                kwargs = {"seven_day_usage": usage, "subject_review_quotas": quotas}
+                old = legacy.select_daily_reviews(config, items, DAY, **kwargs).summary()
+                new = select_daily_reviews(config, items, DAY, **kwargs).summary()
+                self.assertEqual(json.dumps(new).encode("utf-8"), json.dumps(old).encode("utf-8"))
 
     def test_a_miss_does_not_stop_smaller_lower_ranked_items(self) -> None:
         config = _config(20, 1.0, 1.0)

@@ -1,7 +1,11 @@
 """M14 CLI; route commands implement ``contracts/route_plan.md`` (D10 timeline display).
 
+Configuration defaults follow ``contracts/config.md``; snapshot date defaults follow
+``contracts/state_snapshot.md``. Source resolution stays in this CLI assembly layer.
+
 Public interfaces include :func:`main`, :func:`day_plan_main`, :func:`route_main`, and
-:func:`timetable_main` (M18 CLI in ``contracts/timetable.md`` §8).
+:func:`timetable_main` (M18 CLI in ``contracts/timetable.md`` §8). The ``landing`` command
+assembles the M64 targets from the registry; see ``contracts/unit_landing.md``.
 
 Read-only preflight: validate contracts and clip one day's reviews.
 
@@ -33,13 +37,14 @@ import subprocess
 import sys
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 try:
     import yaml
 except ModuleNotFoundError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
+from ky.daily_learning_content import lesson_titles
 from ky.ledger import (
     LEDGER_SUBJECT_CATEGORIES,
     LedgerError,
@@ -95,14 +100,15 @@ from ky.schedule.monthly_close import close_month
 from ky.schedule.planning import RoutePlan, RoutePlanError, route_plan_to_mapping
 from ky.schedule.review_clip import ReviewPolicy, preflight_to_mapping, select_daily_reviews
 from ky.schedule.state_snapshot import build_snapshot, snapshot_to_mapping
-from ky.storage.day_plan_store import (
-    DayPlanStore,
-    StorageError,
-    advance_review_queue,
-    preflight_review_queue,
-)
+from ky.file_io.records import StorageError
+from ky.freeze.event_store import FreezeEventStore
+from ky.learning_state.plan_sources import read_plan_state_sources
+from ky.plan_store.day import DayPlanStore
+from ky.schedule.completion_store import CompletionStore
+from ky.schedule.queue_advance import advance_review_queue
 from ky.storage.review_shards import ReviewShardStore, load_review_queue
-from ky.storage.route_store import RoutePlanStore
+from ky.unit_landing import UnitKey, open_units, resume_unit, workspace_targets
+from ky.plan_store.route import RoutePlanStore
 from ky.timetable import load_school, timetable_for_workspace
 from ky.timetable_io.zfsoft_pdf import import_zfsoft_pdf
 from ky.timetable_io import apply_staging, inspect_isolation, restage
@@ -111,7 +117,6 @@ from ky.pacing.cli import pacing_main
 from ky.pacing.port import settings_for_workspace, cycle_for_date
 from ky.pacing.storage import report_path as pacing_report_path, read_report as read_pacing_report
 from ky.pacing.input import create_pacing_input
-from ky.charts.cli import chart_main
 from ky.question_bank import (
     adapted_question_group_all_retired,
     create_adapted_question_input,
@@ -161,6 +166,17 @@ def _load_workspace_for_default(workspace_arg: str | None, alternative: str) -> 
         raise ContractError(f"{exc}; add {alternative} or --workspace", "--workspace") from exc
 
 
+def _exam_config_for_cli(
+    args: argparse.Namespace, workspace: Workspace | None = None,
+) -> tuple[KaoyanConfig, Workspace | None]:
+    # Explicit configuration is validated first, preserving its existing error precedence.
+    if args.config is not None:
+        return load_config(args.config), workspace
+    if workspace is None:
+        workspace = _load_workspace_for_default(args.workspace, "--config")
+    return load_config(workspace.require("settings.exam_config")), workspace
+
+
 def _discovered_workspace(workspace_arg: str | None) -> Workspace | None:
     """Load the registry if one is named or discoverable; ``None`` only when none exists.
 
@@ -200,7 +216,7 @@ def _freeze_status_for_workspace(
     queue_store = ReviewShardStore(workspace.write_target("state.review_queue"))
     if queue is None:
         queue = queue_store.load() if queue_store.manifest_path.exists() else ()
-    plans_store = DayPlanStore(workspace.write_target("state.plans"))
+    plans_store = FreezeEventStore(workspace.write_target("state.plans"))
     latched = latch_active(plans_store.freeze_events())
     return assess_freeze(day, config, queue, FreezePolicy(), latched=latched)
 
@@ -237,7 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
             "one day's review selection. Writes nothing."
         ),
     )
-    parser.add_argument("--config", required=True, help="path to kaoyan_config.yaml")
+    parser.add_argument("--config", default=None, help="exam config (default: workspace registry)")
     parser.add_argument(
         "--items", default=None,
         help="flat review-items YAML file, review-shard directory, or shard manifest.yaml",
@@ -304,8 +320,15 @@ def _preflight_main(args_in: list[str]) -> int:
         return 3
     freeze = _preflight_freeze(today, config, items, workspace, freeze_policy)
     try:
+        session = None
+        if workspace is not None:
+            from ky.review_sessions import prepare_review_session
+
+            items, day_budget, session = prepare_review_session(
+                workspace, items, today, day_budget, config,
+            )
         result, allocations, payload = calculate_preflight(
-            config, items, today, usage, policy, freeze, day_budget,
+            config, items, today, usage, policy, freeze, day_budget, session=session,
         )
     except ContractError as exc:
         print(f"contract violation: {exc}", file=sys.stderr)
@@ -328,7 +351,10 @@ def _preflight_main(args_in: list[str]) -> int:
         if reminder:
             print(reminder, file=sys.stderr)
         return 0
-    _preflight_print_summary(config, result, freeze, day_budget, route, timetable)
+    _preflight_print_summary(
+        config, result, freeze, day_budget, route, timetable,
+        session_active=session is not None,
+    )
     _preflight_print_review_lists(result, freeze)
     _preflight_print_allocations(result, allocations)
     if reminder:
@@ -372,8 +398,7 @@ def _preflight_read_usage(args: argparse.Namespace) -> dict[str, int] | None:
 def _preflight_load_context(
     args: argparse.Namespace, today: date, *, workspace_override: Workspace | None = None,
 ):
-    config = load_config(args.config)
-    workspace: Workspace | None = workspace_override
+    config, workspace = _exam_config_for_cli(args, workspace_override)
     items_path = args.items
     if items_path is None:
         if workspace is None:
@@ -436,7 +461,7 @@ def _preflight_freeze(
 ) -> FreezeStatus:
     latched = False
     if workspace is not None:
-        plans_store = DayPlanStore(workspace.write_target("state.plans"))
+        plans_store = FreezeEventStore(workspace.write_target("state.plans"))
         latched = latch_active(plans_store.freeze_events())
     return assess_freeze(today, config, items, freeze_policy, latched=latched)
 
@@ -444,15 +469,16 @@ def _preflight_freeze(
 def _preflight_calculate(
     config: KaoyanConfig, items: tuple, today: date, usage: dict[str, int],
     policy: ReviewPolicy, freeze: FreezeStatus, day_budget,
+    *, session=None,
 ):
     result, allocations, _ = calculate_preflight(
-        config, items, today, usage, policy, freeze, day_budget,
+        config, items, today, usage, policy, freeze, day_budget, session=session,
     )
     return result, allocations
 
 
 def _preflight_print_summary(
-    config, result, freeze, day_budget, route, timetable
+    config, result, freeze, day_budget, route, timetable, *, session_active: bool = False
 ) -> None:
     print(f"project            : {config.project_id}")
     if freeze.frozen:
@@ -477,10 +503,19 @@ def _preflight_print_summary(
     if day_budget.total_source == "timetable":
         _preflight_print_timetable(result.today, day_budget.base_minutes, timetable)
     # With phase quotas the soft figure is their sum, not the configured ratio (sol round 114).
-    soft_source = (
-        "timeline quotas" if day_budget.subject_review_quotas is not None
-        else f"ratio {config.review_reserve_ratio}"
-    )
+    # An active M44 review session replaces the route phase's per-subject quotas with demand-
+    # driven ones (contracts/review_sessions.md), so the quotas in day_budget are the session's
+    # even when a phase was hit; only the caller knows whether a session is active, and
+    # comparing quota values would be guesswork. Without a phase, quotas can only be the
+    # session's (contracts/route_plan.md line 74).
+    has_quotas = day_budget.subject_review_quotas is not None
+    in_phase = day_budget.phase_index is not None
+    if session_active:
+        soft_source = "review session quotas"
+    elif has_quotas and in_phase:
+        soft_source = "timeline quotas"
+    else:
+        soft_source = f"ratio {config.review_reserve_ratio}"
     if freeze.frozen:
         print("review soft / hard : 冻结期间不生效")
     else:
@@ -488,15 +523,18 @@ def _preflight_print_summary(
             f"review soft / hard : {result.soft_target_minutes} / {result.hard_cap_minutes} min "
             f"({soft_source} / {config.hard_max_ratio})"
         )
-    if not freeze.frozen and day_budget.subject_review_quotas is not None:
+    if not freeze.frozen and in_phase and (session_active or has_quotas):
         phase = next(
             phase for phase in route.phases if phase.index == day_budget.phase_index
         )
-        quotas = " ".join(
-            f"{subject_id}={minutes}"
-            for subject_id, minutes in sorted(day_budget.subject_review_quotas.items())
-        )
-        print(f"timeline phase     : {phase.index} {phase.label} ({quotas})")
+        if session_active:
+            detail = "replaced by review session"
+        else:
+            detail = " ".join(
+                f"{subject_id}={minutes}"
+                for subject_id, minutes in sorted(day_budget.subject_review_quotas.items())
+            )
+        print(f"timeline phase     : {phase.index} {phase.label} ({detail})")
     print()
 
 
@@ -702,7 +740,7 @@ def _resume_context(args, day):
         pacing_initial=pacing_settings,
     )
     mapping = resume_plan_to_mapping(plan)
-    plans_store = DayPlanStore(workspace.write_target("state.plans"))
+    plans_store = FreezeEventStore(workspace.write_target("state.plans"))
     unresolved = unresolved_freezes(plans_store.freeze_events())
     latest_freeze = max((event.day for event in unresolved), default=None)
     if latest_freeze is not None and latest_freeze > day:
@@ -993,13 +1031,15 @@ def _snapshot_parser() -> argparse.ArgumentParser:
         prog="py -m ky snapshot",
         description="Print today's read-only state snapshot. Writes nothing.",
     )
-    parser.add_argument("--config", required=True)
+    parser.add_argument("--config", default=None, help="exam config (default: workspace registry)")
     parser.add_argument(
         "--items", default=None,
         help="flat review-items YAML file, review-shard directory, or shard manifest.yaml",
     )
     parser.add_argument("--date", default=None, help="ISO date to snapshot as-of (default: today)")
-    parser.add_argument("--target-exam-date", default=None, help="ISO date; enables days_to_exam")
+    parser.add_argument(
+        "--target-exam-date", default=None, help="ISO date (default: current route target)",
+    )
     parser.add_argument(
         "--vocab-db", default=None, help="override path to the vocabulary sqlite db",
     )
@@ -1026,18 +1066,27 @@ def _snapshot_parse_dates(args) -> tuple[date, date | None] | None:
     return today, target_exam_date
 
 
-def _snapshot_items(args):
-    workspace = (
-        _load_workspace_for_default(args.workspace, "--items")
-        if args.items is None
-        else load_workspace(args.workspace)
-    )
+def _snapshot_items(args, workspace: Workspace | None = None):
+    if workspace is None:
+        workspace = (
+            _load_workspace_for_default(args.workspace, "--items")
+            if args.items is None
+            else load_workspace(args.workspace)
+        )
     items_path = (
         args.items if args.items is not None else workspace.write_target("state.review_queue")
     )
     items = load_review_queue(items_path)
     vocab_db = Path(args.vocab_db) if args.vocab_db else None
     return workspace, items, vocab_db
+
+
+def _snapshot_target_date(explicit: date | None, workspace: Workspace) -> date | None:
+    if explicit is not None or workspace.routes is None:
+        return explicit
+    store = RoutePlanStore(workspace.write_target("state.routes"))
+    route = store.read_state_sources().route
+    return route.target_exam_date if route is not None else None
 
 
 def _snapshot_print_text(snapshot) -> None:
@@ -1079,8 +1128,9 @@ def snapshot_main(argv: list[str]) -> int:
     today, target_exam_date = parsed_dates
 
     try:
-        config = load_config(args.config)
-        workspace, items, vocab_db = _snapshot_items(args)
+        config, workspace = _exam_config_for_cli(args)
+        workspace, items, vocab_db = _snapshot_items(args, workspace)
+        target_exam_date = _snapshot_target_date(target_exam_date, workspace)
         snapshot = build_snapshot(
             config,
             items,
@@ -1089,7 +1139,7 @@ def snapshot_main(argv: list[str]) -> int:
             vocab_db=vocab_db,
             workspace=workspace,
         )
-    except (ContractError, KnowledgePointError, CompletionError) as exc:
+    except (ContractError, KnowledgePointError, CompletionError, StorageError) as exc:
         # A registered tree, or a stored completion event, that fails its own contract is a
         # contract violation, not a crash (sol round 86, M2).
         print(f"contract violation: {exc}", file=sys.stderr)
@@ -1113,19 +1163,32 @@ def planner_input_main(argv: list[str]) -> int:
         "--kind", choices=("day", "route", "pacing", "adapted-questions"), default="day"
     )
     parser.add_argument("--knowledge-point", default=None)
+    parser.add_argument(
+        "--levels", default=None,
+        help="adapted-questions only: comma separated difficulties, one question per level",
+    )
     parser.add_argument("--date", help="planning day, ISO YYYY-MM-DD")
     parser.add_argument("--cycle-end", help="pacing report cycle end, ISO YYYY-MM-DD")
-    parser.add_argument("--today", help="pacing input as-of day, ISO YYYY-MM-DD")
+    parser.add_argument("--today", help="pacing or adapted-questions as-of day, ISO YYYY-MM-DD")
     parser.add_argument("--config", default=None, help="exam configuration (default: workspace)")
     parser.add_argument("--workspace", default=None, help="workspace registry (otherwise discover)")
     args = parser.parse_args(argv)
+    if args.levels is not None and args.kind != "adapted-questions":
+        print("usage error: --levels applies to --kind adapted-questions only", file=sys.stderr)
+        return 3
     if args.kind == "adapted-questions":
         if not args.knowledge_point:
             print("usage error: --knowledge-point is required", file=sys.stderr)
             return 3
+        levels = None if args.levels is None else tuple(args.levels.split(","))
+        today = _parse_iso_date(args.today, "--today") if args.today else date.today()
+        if today is None:
+            return 3
         try:
+            workspace = load_workspace(args.workspace)
             path, digest = create_adapted_question_input(
-                args.knowledge_point, workspace_path=args.workspace,
+                args.knowledge_point, levels=levels, workspace=workspace,
+                taught_lessons=lesson_titles(workspace, today),
             )
         except (ContractError, StorageError, OSError, ValueError) as exc:
             print(f"contract violation: {exc}", file=sys.stderr)
@@ -1246,30 +1309,48 @@ def review_questions_main(argv: list[str]) -> int:
             preflight_args, today, workspace_override=workspace,
         )
         policy, freeze_policy = _preflight_policies(preflight_args)
-        plans = DayPlanStore(workspace.write_target("state.plans"))
-        plan_state = plans.read_state_sources()
+        plans_root = workspace.write_target("state.plans")
+        plan_state = read_plan_state_sources(plans_root)
+        plans = FreezeEventStore(plans_root)
         freeze = assess_freeze(
             today, config, items, freeze_policy,
             latched=latch_active(plan_state.freeze_events),
         )
-        selected, _ = _preflight_calculate(
-            config, items, today, {}, policy, freeze, day_budget,
+        from ky.review_sessions import prepare_review_session, expand_session_items
+        from ky.learning_context import planning_learning_context
+
+        originals = items
+        learning_context = planning_learning_context(workspace, today)
+        items, day_budget, session = prepare_review_session(
+            workspace, items, today, day_budget, config,
+            learning=learning_context or {"notes": []},
         )
+        selected, _ = _preflight_calculate(
+            config, items, today, {}, policy, freeze, day_budget, session=session,
+        )
+        chosen = (expand_session_items(session, selected.selected, originals)
+                  if session is not None else selected.selected)
         bank_path = (
             workspace.write_target("state.question_bank")
             if workspace.question_bank is not None else None
         )
         bank = load_question_bank(bank_path) if bank_path is not None else ()
         output = build_review_questions(
-            workspace, selected.selected, bank_path, bank, plan_state.completions,
+            workspace, chosen, bank_path, bank, plan_state.completions,
+            config=config, plan_store=plans,
         )
     except (ContractError, StorageError, KnowledgePointError, ValueError) as exc:
         print(f"contract violation: {exc}", file=sys.stderr)
         return 2
     payload = {"date": today.isoformat(), "reviews": output}
+    if learning_context is not None:
+        payload["learning_context"] = learning_context
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
     else:
+        if learning_context is not None:
+            for note in learning_context["notes"]:
+                print(f"学习记录 {note['recorded_on']}：{note['original_text']}")
         for record in output:
             status = record.get("status", record.get("question_level", "缺题"))
             check = record.get("check", "-")
@@ -1443,7 +1524,7 @@ def _day_plan_advance(rest: list[str]) -> int:
         else:
             review_path = Path(args.review_store)
         config = load_config(config_path)
-        event = DayPlanStore(store_path).load_completion_event(day)
+        event = CompletionStore(store_path).load_completion_event(day)
         if event is None:
             raise ContractError("no completion event for date", f"day.{day.isoformat()}")
         report = advance_loaded_event(event, config, ReviewShardStore(review_path))
@@ -1773,7 +1854,7 @@ def _month_close_compute(args, config, store_path):
         store_path, subject_weights=weights, max_single_item_minutes=args.max_single_item_minutes
     )
     plans = list(store.load_month(args.year, args.month))
-    completions = list(store.load_month_completions(args.year, args.month))
+    completions = list(CompletionStore(store_path).load_month_completions(args.year, args.month))
     return close_month(
         args.year, args.month, plans, subject_weights=weights,
         max_single_item_minutes=args.max_single_item_minutes,
@@ -1830,7 +1911,7 @@ def _month_close_print_text(mc) -> None:
 
 def month_close_main(argv: list[str]) -> int:
     """``py -m ky month-close``: read-only. Computes the close live from the day plans already in
-    the store and prints it -- it never calls ``DayPlanStore.write_month_close`` itself. Turning
+    the store and prints it -- it never calls ``MonthCloseStore.write_month_close`` itself. Turning
     a month-close into unwritable history is a deliberate, separate, later act (see round-37 §8).
 
     Exit codes: 0 = printed, 3 = usage error.
@@ -2312,7 +2393,121 @@ def _migration_summary(plan: MigrationPlan) -> str:
     return "\n".join(lines)
 
 
+def landing_main(argv: list[str]) -> int:
+    """List or replay unfinished M64 units (contracts/unit_landing.md)."""
+    parser = argparse.ArgumentParser(prog="ky landing", description=landing_main.__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    status = commands.add_parser("status")
+    status.add_argument("--workspace", required=True)
+    resume = commands.add_parser("resume")
+    resume.add_argument("unit")
+    resume.add_argument("--workspace", required=True)
+    resume.add_argument("--dry-run", action="store_true")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return 0 if exc.code == 0 else 3
+    try:
+        unit = UnitKey.parse(args.unit) if args.action == "resume" else None
+        if unit is not None and unit.namespace == "intake":
+            intake_id = "/".join(unit.parts)
+            print(f"请用 py -3.12 -m ky intake land {intake_id} --workspace <同一注册表> "
+                  "续做（会一并复核）", file=sys.stderr)
+            return 2
+        if unit is not None and unit.namespace == "textbook-intake":
+            intake_id = "/".join(unit.parts)
+            print(f"请用 py -3.12 -m ky textbook-intake land {intake_id} "
+                  "--workspace <同一注册表> 续做（会一并复核）", file=sys.stderr)
+            return 2
+        workspace = load_workspace(args.workspace)
+        root = workspace.write_target("state.unit_landings")
+        if unit is None:
+            for opened in open_units(root):
+                print(opened.as_text())
+            return 0
+        targets = workspace_targets(workspace)
+        result = resume_unit(root, unit, targets, dry_run=args.dry_run)
+        for index, outcome in result.outcomes:
+            print(f"{index}: {outcome}")
+        return 0
+    except (ContractError, OSError) as exc:
+        print(f"contract violation: {exc}", file=sys.stderr)
+        return 2
+
+
 SUBCOMMANDS = {
+    "learner-profile": (
+        __import__("ky.learner_profile.cli", fromlist=["learner_profile_main"])
+        .learner_profile_main,
+        "Store and show learner evidence and explicit context (learner_profile).",
+    ),
+    "score-band": (
+        __import__("ky.score_band.cli", fromlist=["score_band_main"]).score_band_main,
+        "Check score-band references and eligibility (M84).",
+    ),
+    "subject": (
+        __import__("ky.workspace_registration_cli", fromlist=["subject_main"]).subject_main,
+        "Declare a subject in the workspace registry (M14).",
+    ),
+    "intake": (
+        __import__("ky.exam_year_intake.cli", fromlist=["intake_main"]).intake_main,
+        "Prepare, approve, land, register or verify an annual exam intake (M67).",
+    ),
+    "req-graph": (
+        __import__("ky.requirement_graph.cli", fromlist=["req_graph_main"]).req_graph_main,
+        "Check or trace a requirement graph (M81).",
+    ),
+    "step-evidence": (
+        __import__("ky.step_evidence.cli", fromlist=["step_evidence_main"]).step_evidence_main,
+        "Check step evidence or locate a frontier (M82).",
+    ),
+    "train-select": (
+        __import__("ky.training_selection.cli", fromlist=["train_select_main"]).train_select_main,
+        "Select a training batch or describe practice (M83).",
+    ),
+    "stage-ladder": (
+        __import__("ky.stage_ladder.cli", fromlist=["stage_ladder_main"]).stage_ladder_main,
+        "Check and revise cumulative study stages (M85).",
+    ),
+    "goal-daily": (
+        __import__("ky.goal_daily.cli", fromlist=["goal_daily_main"]).goal_daily_main,
+        "Plan reverse-goal daily learning (goal_daily).",
+    ),
+    "goal-delivery": (
+        __import__("ky.goal_delivery.cli", fromlist=["goal_delivery_main"]).goal_delivery_main,
+        "Deliver reverse-goal daily sheets and collect drafts (goal_delivery).",
+    ),
+    "daily-content": (
+        __import__("ky.daily_learning_content.cli", fromlist=["daily_content_main"]).daily_content_main,
+        "Prepare, save and read detailed daily learning content (M36).",
+    ),
+    "textbook-text": (
+        __import__("ky.textbook_text.cli", fromlist=["textbook_text_main"]).textbook_text_main,
+        "Locate textbook pages and read their text, OCR for scanned pages (M48).",
+    ),
+    "textbook-toc": (
+        __import__("ky.textbook_toc.cli", fromlist=["textbook_toc_main"]).textbook_toc_main,
+        "Build an index from a scanned textbook's printed contents pages to PDF pages (M49).",
+    ),
+    "ai-draft": (
+        __import__("ky.ai_draft.cli", fromlist=["ai_draft_main"]).ai_draft_main,
+        "Show AI drafting executor profiles and task selection (M74).",
+    ),
+    "goal-web": (
+        __import__("ky.goal_web.cli", fromlist=["goal_web_main"]).goal_web_main,
+        "Serve or export a read-only local web viewer for delivered goal day sheets.",
+    ),
+    "textbook-intake": (
+        __import__("ky.textbook_tree_intake.cli", fromlist=["textbook_intake_main"])
+        .textbook_intake_main,
+        "Prepare, approve, land or verify a textbook knowledge tree (M73).",
+    ),
+    "workspace": (
+        __import__(
+            "ky.daily_learning_content.module_catalog", fromlist=["catalog_main"],
+        ).catalog_main,
+        "Find registered module interfaces and dependencies.",
+    ),
     "preflight": (
         _preflight_main,
         "Validate the exam configuration and review queue, then select one day's reviews.",
@@ -2330,15 +2525,21 @@ SUBCOMMANDS = {
     "month-close": (month_close_main, "Print a read-only monthly close from recorded day plans."),
     "route": (route_main, "Submit or show a route plan."),
     "review-queue": (review_queue_main, "Check queue references or migrate a subject syllabus."),
+    "landing": (landing_main, "List or resume recoverable unit writes (M64)."),
     "review-questions": (review_questions_main, "Select today's review questions by mastery tier."),
     "learn": (learn_main, "Add completed knowledge points to the review queue."),
+    "learn-note": (__import__("ky.learning_notes.cli", fromlist=["note_main"]).note_main,
+                   "Record natural-language study notes and submit their interpretation."),
+    "preferences": (
+        __import__("ky.preferences.cli", fromlist=["preferences_main"]).preferences_main,
+        "Check personal preferences and workspace registrations.",
+    ),
+    "diagnostic": (__import__("ky.diagnostics.cli", fromlist=["diagnostic_main"]).diagnostic_main,
+                   "Run onboarding or monthly diagnostics and confirm a stage plan."),
     "question-bank": (question_bank_main, "Submit or retire adapted questions."),
     "resume": (resume_main, "Replan the registered overdue review queue."),
     "timetable": (timetable_main, "Show, validate, stage, or apply timetable data."),
     "pacing": (pacing_main, "Generate a deterministic pacing review report."),
-    "chart": (chart_main, "Generate offline timetable and study-progress charts."),
-    "web": (__import__("ky.web.cli", fromlist=["web_main"]).web_main,
-            "Run the local today view in a browser."),
 }
 
 

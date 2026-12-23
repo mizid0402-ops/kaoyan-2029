@@ -35,6 +35,8 @@ __all__ = [
     "ContractError",
     "SubjectBudget",
     "ReviewPolicy",
+    "QuestionLevels",
+    "DailyRunConfig",
     "KaoyanConfig",
     "ReviewSchedule",
     "ReviewItem",
@@ -74,6 +76,8 @@ CONFIG_ROOT_KEYS = frozenset(
         "hard_max_ratio",
         "subjects",
         "review_policy",
+        "question_levels",
+        "daily_run",
     }
 )
 SUBJECT_KEYS = frozenset({"subject_id", "display_name", "weight", "active", "min_daily_minutes"})
@@ -361,6 +365,24 @@ class ReviewPolicy:
 
 
 @dataclass(frozen=True)
+class QuestionLevels:
+    """M50 switch: pick review questions by review round (``contracts/question_supply.md``)."""
+
+    enabled: bool = False
+
+
+DEFAULT_QUESTION_GEN_MAX_CALLS = 3
+
+
+@dataclass(frozen=True)
+class DailyRunConfig:
+    """M47 knobs that belong to the exam configuration (``contracts/config.md`` §2.3b)."""
+
+    # Question-supply AI calls per day, counted apart from the lesson's own ``ai_calls``.
+    question_gen_max_calls: int = DEFAULT_QUESTION_GEN_MAX_CALLS
+
+
+@dataclass(frozen=True)
 class KaoyanConfig:
     """The exam configuration contract.
 
@@ -376,6 +398,8 @@ class KaoyanConfig:
     hard_max_ratio: float
     subjects: tuple[SubjectBudget, ...]
     review_policy: ReviewPolicy = ReviewPolicy()
+    question_levels: QuestionLevels = QuestionLevels()
+    daily_run: DailyRunConfig = DailyRunConfig()
 
     # -- derived views ----------------------------------------------------
 
@@ -522,6 +546,29 @@ def _config_review_policy(root: Mapping[str, Any]) -> ReviewPolicy:
     return ReviewPolicy(self_rating_mode, algorithm)
 
 
+def _config_question_levels(root: Mapping[str, Any]) -> QuestionLevels:
+    node = _require_mapping(root.get("question_levels", {}), "question_levels")
+    _reject_unknown_keys(node, frozenset({"enabled"}), "question_levels")
+    enabled = node.get("enabled", False)
+    # type(x) is bool: 0/1 and "true" must not switch a user-visible behaviour on (M50-A1).
+    if type(enabled) is not bool:
+        raise ContractError("enabled must be a boolean", "question_levels.enabled")
+    return QuestionLevels(enabled)
+
+
+def _config_daily_run(root: Mapping[str, Any]) -> DailyRunConfig:
+    node = _require_mapping(root.get("daily_run", {}), "daily_run")
+    _reject_unknown_keys(node, frozenset({"question_gen_max_calls"}), "daily_run")
+    calls = node.get("question_gen_max_calls", DEFAULT_QUESTION_GEN_MAX_CALLS)
+    # type(x) is int: True, 3.0 and "3" must not set a call budget that spends AI quota (A2).
+    if type(calls) is not int or calls < 1:
+        raise ContractError(
+            "question_gen_max_calls must be a positive integer",
+            "daily_run.question_gen_max_calls",
+        )
+    return DailyRunConfig(calls)
+
+
 def _config_project_and_budget(
     root: Mapping[str, Any],
 ) -> tuple[str, int, float, float]:
@@ -621,6 +668,8 @@ def validate_config(raw: Any, *, source: str = "<mapping>") -> KaoyanConfig:
     root = _config_root(raw, source)
     schema_version = _config_schema_version(root)
     review_policy = _config_review_policy(root)
+    question_levels = _config_question_levels(root)
+    daily_run = _config_daily_run(root)
     project_id, default_daily_minutes, review_reserve_ratio, hard_max_ratio = (
         _config_project_and_budget(root)
     )
@@ -638,6 +687,8 @@ def validate_config(raw: Any, *, source: str = "<mapping>") -> KaoyanConfig:
         hard_max_ratio=hard_max_ratio,
         subjects=subjects,
         review_policy=review_policy,
+        question_levels=question_levels,
+        daily_run=daily_run,
     )
 
 
@@ -658,10 +709,16 @@ def config_to_mapping(config: KaoyanConfig) -> dict[str, Any]:
     ``review_policy.algorithm`` is written only when it is not the default ``ladder``:
     input packages of configs that omit the key must keep their bytes and hashes
     (``contracts/review_progress.md`` FSRS section, AGENTS.md known defect 7).
+    ``question_levels`` follows the same rule: written only when enabled (M50-A1), and
+    ``daily_run`` only when its value is not the default (M50-A2).
     """
     mapping = asdict(config)
     if config.review_policy.algorithm == "ladder":
         del mapping["review_policy"]["algorithm"]
+    if not config.question_levels.enabled:
+        del mapping["question_levels"]
+    if config.daily_run == DailyRunConfig():
+        del mapping["daily_run"]
     return mapping
 
 

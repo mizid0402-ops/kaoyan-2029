@@ -18,7 +18,6 @@ import yaml
 
 from ky.ledger import load_ledger
 from ky.models import load_config
-from ky.projection import build_projection
 from ky.schedule.state_snapshot import build_snapshot
 from ky.workspace import load_workspace
 
@@ -199,24 +198,6 @@ class SubjectOnboardingContractTest(unittest.TestCase):
                 workspace=workspace,
             )
             self.assertIsNotNone(snapshot.subject(subject).tree_total)
-
-            output = root / "projection.sqlite"
-            build_projection(workspace, output)
-            with closing(sqlite3.connect(output)) as connection:
-                row = connection.execute(
-                    "SELECT domain FROM knowledge_points WHERE subject_id=? LIMIT 1",
-                    (subject,),
-                ).fetchone()
-                self.assertIsNotNone(row)
-                self.assertIsNone(row[0])
-                point_ids = {
-                    record[0]
-                    for record in connection.execute(
-                        "SELECT knowledge_point_id FROM knowledge_points WHERE subject_id=?",
-                        (subject,),
-                    )
-                }
-                self.assertIn(f"{subject}.agronomy.chapter", point_ids)
 
             bad_tree = _write_tree(root, subject=subject, mismatch=True)
             registry_doc["reference"]["knowledge_trees"][subject] = (

@@ -18,7 +18,7 @@ from ky.schedule.completion import (
     reset_for_relearning,
 )
 from ky.schedule.fsrs_algorithm import FsrsAlgorithm
-from ky.storage.day_plan_store import advance_review_queue
+from ky.schedule.queue_advance import advance_review_queue
 from ky.storage.review_shards import ReviewShardStore
 
 

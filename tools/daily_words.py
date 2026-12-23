@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from ky.storage.day_plan_store import DayPlanStore
+from ky.schedule.completion_store import CompletionStore
 from ky.workspace import find_workspace, load_workspace
 
 
@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         workspace = load_workspace(find_workspace(explicit=args.workspace))
         db = args.db or workspace.require("reference.vocabulary_db")
-        delivered = DayPlanStore(workspace.plans).delivered_words()
+        delivered = CompletionStore(workspace.plans).delivered_words()
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         delivered_groups = _delivered_groups(conn, delivered)

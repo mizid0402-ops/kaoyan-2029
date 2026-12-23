@@ -14,7 +14,7 @@ from unittest.mock import patch
 import yaml
 
 from ky.models import ContractError
-from ky.planner.port import canonical_json_bytes
+from ky.file_io.canonical_json import canonical_json_bytes
 from ky.timetable import (
     Semester,
     semester_from_mapping,
@@ -489,7 +489,7 @@ class TimetableIORound236Tests(unittest.TestCase):
     """Regression cases from sol round 236 (R1 isolation of real temporaries, R2 one read)."""
 
     def test_file_level_ignores_allow_apply_and_check_the_replacement_temporary(self) -> None:
-        import ky.storage.atomic as atomic
+        import ky.file_io.atomic as atomic
         import ky.timetable_io.operations as operations
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -1369,7 +1369,7 @@ class TimetableIOBaseResolverTests(unittest.TestCase):
 
         from ky.models import load_config
         from ky.schedule.planning import Phase, RoutePlan
-        from ky.storage.route_store import RoutePlanStore
+        from ky.plan_store.route import RoutePlanStore
         from ky.timetable_io import base_resolver
 
         config_path = ROOT / "tests" / "fixtures" / "config" / "config-minimal.yaml"
@@ -1398,7 +1398,7 @@ class TimetableIOBaseResolverTests(unittest.TestCase):
 
         from ky.models import load_config
         from ky.schedule.planning import Phase, RoutePlan
-        from ky.storage.route_store import RoutePlanStore
+        from ky.plan_store.route import RoutePlanStore
         from ky.timetable_io import base_resolver
 
         config_path = ROOT / "tests" / "fixtures" / "config" / "config-minimal.yaml"
@@ -1439,7 +1439,7 @@ class TimetableIOBaseResolverTests(unittest.TestCase):
 
         from ky.models import load_config
         from ky.schedule.planning import Phase, RoutePlan
-        from ky.storage.route_store import RoutePlanStore
+        from ky.plan_store.route import RoutePlanStore
         from ky.timetable import load_referenced_schools
         from ky.timetable_io import preview_lines
 

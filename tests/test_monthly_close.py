@@ -18,7 +18,7 @@ from datetime import date
 from pathlib import Path
 
 from ky.schedule.completion import CompletionEvent, ReviewCompletion, VocabProgress
-from ky.storage.day_plan_store import DayPlanStore
+from ky.schedule.completion_store import CompletionStore
 
 from ky.schedule.longitudinal import DayPlan
 from ky.schedule.monthly_close import close_month, month_bounds
@@ -113,7 +113,7 @@ class TestVocabChannelAgainstRealDb(unittest.TestCase):
 
 class TestVocabDatabaseStaysFrozen(unittest.TestCase):
     """round-37 §6/§8: the vocabulary database is permanently read-only. Delivery/practice
-    tracking going forward lives in external completion events (ky.storage.day_plan_store), not
+    tracking going forward lives in external completion events (ky.schedule.completion_store), not
     in the database's own delivery_log, which remains available as a read-only migration input."""
 
     @unittest.skipUnless(HAVE_DB, "vocabulary database not built")
@@ -137,7 +137,7 @@ class TestVocabDatabaseStaysFrozen(unittest.TestCase):
 
         batch = preview_batch(10, db=VOCAB_DB)
         with tempfile.TemporaryDirectory() as tmp:
-            store = DayPlanStore(tmp)
+            store = CompletionStore(tmp)
             event = CompletionEvent(
                 day=date(2026, 9, 20),
                 vocab=VocabProgress(delivered_words=batch.words, practiced_words=()),

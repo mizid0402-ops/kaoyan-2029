@@ -1,0 +1,370 @@
+# 测试分块登记（M22，规格 contracts/test_blocks.md）。
+# 路径模式：相对仓库根、/ 分隔，fnmatch 匹配；* 可跨 /，所以 ky/web/* 覆盖整个包。
+# 新增测试文件或新增 ky/ 包必须在这里登记，否则 tests.contract.test_select_tests 失败（W4）。
+version: 1
+
+# 改到这些路径就跑全量：几乎所有测试都依赖它们（W3）
+full_suite:
+  - .gitattributes
+  - ky/__init__.py
+  - ky/models.py
+  - ky/workspace.py
+  - ky/file_io/*
+  - ky/contracts/*
+  - tests/__init__.py
+  - tests/contract/__init__.py
+  - tests/_*.py
+  - tests/fixtures/*
+  - kaoyan.workspace.yaml
+  - kaoyan.workspace.local.yaml
+  - pyproject.toml
+
+# 改到这些路径不需要跑测试（文档、审查材料、端口规格正文——没有测试按路径读它们）
+no_tests:
+  - docs/*
+  - review/*
+  - contracts/*
+  - README.md
+  - AGENTS.md
+  - CLAUDE.md
+  - 交接文档.md
+  - .gitignore
+  - .claude/*
+  - outputs/*
+  - logs/*
+  - cache/*
+  - tmp/*
+  - staging/*
+  - study-output/*
+  - Claude outputs/*
+
+# 分发枢纽：传播它自身及它直接 import 的模块的改动，更远的改动不经它传出
+hubs:
+  - ky/__main__.py
+
+# 改到这些路径就附带跑的块（不算归属：未登记的文件照样退回全量）
+companions:
+  - paths: [ky/*]
+    block: rules
+
+# 按模块地图的域 / 子域分块，一个测试块不跨两个域（W1，用户 2026-12-02）。
+# 顺序照地图 §2 从下往上：底座、资料接入、参考数据、学习记录、时间、复习与掌握、规划与复盘、每日学习、展示、入口。
+blocks:
+  - name: core
+    title: 底座：工作区注册表与共享底层
+    modules: [M0, M13, M22, M63, M64, M74]
+    sources:
+      - tests/blocks.yaml
+      - tools/select_tests.py
+      - ky/workspace_registration.py
+      - ky/workspace_registration_cli.py
+      - ky/preferences/*
+      - ky/unit_landing/*
+      - ky/ai_draft/*
+      - examples/*
+    tests:
+      - tests.contract.test_workspace
+      - tests.contract.test_workspace_registration
+      - tests.contract.test_preferences
+      - tests.contract.test_unit_landing
+      - tests.contract.test_ai_draft
+      - tests.contract.test_storage_split_baseline
+      - tests.test_contracts
+      - tests.test_baseline_harness
+      - tests.contract.test_config_port
+      - tests.contract.test_state_snapshot_counts_baseline
+      - tests.contract.test_select_tests
+  - name: rules
+    title: 底座：包依赖规则
+    modules: [M22]
+    sources: []
+    tests:
+      - tests.contract.test_dependency_rules
+  - name: ingestion
+    title: 资料接入
+    modules: [M1, M48, M49, M66, M67, M73]
+    sources:
+      - ky/acquisition/*
+      - ky/textbook_text/*
+      - ky/textbook_toc/*
+      - ky/intake_draft/*
+      - ky/exam_year_intake/*
+      - ky/textbook_tree_intake/*
+      - tools/*
+      - data/*
+    tests:
+      - tests.contract.test_material_restore_port
+      - tests.contract.test_textbook_text
+      - tests.contract.test_textbook_toc
+      - tests.contract.test_intake_draft
+      - tests.contract.test_exam_year_intake
+      - tests.contract.test_textbook_tree_intake
+      - tests.test_netem_source
+      - tests.test_question_extraction
+      - tests.test_tool_exit_paths
+      - tests.test_tools_catalog
+      - tests.test_round24_weighted_tree
+      - tests.test_round29_quote_locate
+      - tests.test_round29_tree_split
+      - tests.test_tree_source_support
+      - tests.test_eng1_vocabulary
+  - name: reference
+    title: 参考数据
+    modules: [M2–M7, M24]
+    sources:
+      - ky/knowledge/*
+      - ky/ledger/*
+      - ky/exam/*
+      - ky/schedule/vocab_channel.py
+      - ky/review/__init__.py
+      - ky/review/check_questions.py
+      - tools/*
+      - data/*
+      - ky/__main__.py
+    tests:
+      - tests.test_citation_gate
+      - tests.test_corpus_window
+      - tests.test_data_manifest
+      - tests.test_exam_index
+      - tests.test_knowledge_contract
+      - tests.test_ledger
+      - tests.test_ledger_cli
+      - tests.test_tree_integrity
+      - tests.test_verify_tree_shapes
+      - tests.test_migrate_vocab_delivery
+      - tests.contract.test_citation_gate_port
+      - tests.contract.test_exam_index_port
+      - tests.contract.test_index_tree_verifiers
+      - tests.contract.test_knowledge_tree_port
+      - tests.contract.test_ledger_port
+      - tests.contract.test_paper_shape_port
+      - tests.contract.test_syllabus_mapping_port
+      - tests.contract.test_topic_weights_port
+      - tests.contract.test_subject_onboarding
+      - tests.contract.test_vocabulary_port
+      - tests.contract.test_check_questions_port
+  - name: reference-score-band
+    title: 参考数据：分数段参考
+    modules: [M84]
+    sources:
+      - ky/score_band/*
+    tests:
+      - tests.contract.test_score_band
+  - name: reference-requirement-graph
+    title: 参考数据：要求图
+    modules: [M81]
+    sources:
+      - ky/requirement_graph/*
+    tests:
+      - tests.contract.test_requirement_graph
+  - name: step-evidence
+    title: 复习与掌握：步骤证据
+    modules: [M82]
+    sources:
+      - ky/step_evidence/*
+    tests:
+      - tests.contract.test_step_evidence
+  - name: training-selection
+    title: 复习与掌握：训练选择
+    modules: [M83]
+    sources:
+      - ky/training_selection/*
+    tests:
+      - tests.contract.test_training_selection
+  - name: cs408-lectures
+    title: 旁路：408 讲解 PPT 生产线（不属于任何域）
+    modules: [M21]
+    sources:
+      - tools/*
+      - data/*
+    tests:
+      - tests.test_cs408_lecture_pipeline
+  - name: learning-record
+    title: 学习记录
+    modules: [M34, M35, M40, M62, learner_profile]
+    sources:
+      - ky/learning_notes/*
+      - ky/learning_record_scope/*
+      - ky/diagnostics/*
+      - ky/learning_context/*
+      - ky/learner_profile/*
+    tests:
+      - tests.contract.test_learning_notes_port
+      - tests.contract.test_learning_record_scope
+      - tests.contract.test_diagnostics_port
+      - tests.contract.test_learning_workflow
+      - tests.contract.test_learner_profile
+  - name: time
+    title: 时间
+    modules: [M8, M11, M18, M26, M29, M43]
+    sources:
+      - ky/schedule/__init__.py
+      - ky/schedule/budget.py
+      - ky/schedule/planning.py
+      - ky/schedule/longitudinal.py
+      - ky/plan_store/*
+      - ky/availability/*
+      - ky/timetable/*
+      - ky/timetable_io/*
+      - ky/timetable_changes/*
+      - ky/__main__.py
+      - data/*
+    tests:
+      - tests.test_planning
+      - tests.test_longitudinal
+      - tests.test_day_plan_store
+      - tests.contract.test_availability_port
+      - tests.contract.test_day_budget_port
+      - tests.contract.test_day_plan_store_port
+      - tests.contract.test_route_plan_port
+      - tests.contract.test_state_sources_port
+      - tests.contract.test_timetable_port
+      - tests.contract.test_timetable_io_port
+      - tests.contract.test_timetable_io_zfsoft_pdf
+      - tests.contract.test_timetable_changes
+  - name: review-schedule
+    title: 复习与掌握：复习排程
+    modules: [M9, M10, M12, M25, M27, M32, M44, M61, M65]
+    sources:
+      - ky/schedule/review_clip.py
+      - ky/schedule/completion.py
+      - ky/schedule/fsrs_algorithm.py
+      - ky/schedule/state_snapshot.py
+      - ky/review/syllabus_migration.py
+      - ky/freeze/*
+      - ky/review_intake/*
+      - ky/review_sessions/*
+      - ky/learning_state/*
+      - ky/storage/*
+      - ky/schedule/completion_store.py
+      - ky/schedule/queue_advance.py
+      - ky/__main__.py
+      - data/*
+    tests:
+      - tests.test_completion
+      - tests.test_storage
+      - tests.contract.test_review_item_write
+      - tests.test_review_queue_advance
+      - tests.test_review_scheduler
+      - tests.contract.test_review_clip_port
+      - tests.contract.test_review_progress_port
+      - tests.contract.test_fsrs_algorithm_port
+      - tests.contract.test_freeze_port
+      - tests.contract.test_freeze_scheduled_backlog
+      - tests.contract.test_resume_port
+      - tests.contract.test_syllabus_migration_port
+      - tests.contract.test_review_intake_port
+      - tests.contract.test_review_sessions
+      - tests.test_state_snapshot
+      - tests.contract.test_state_snapshot_port
+  - name: questions
+    title: 复习与掌握：出题与掌握
+    modules: [M30, M31, M50]
+    sources:
+      - ky/question_bank/*
+      - ky/question_supply/*
+      - ky/mastery/*
+      - ky/__main__.py
+      - data/*
+    tests:
+      - tests.contract.test_question_bank_port
+      - tests.contract.test_question_supply
+      - tests.contract.test_mastery_port
+  - name: cards
+    title: 复习与掌握：卡片
+    modules: [M39, M41, M58]
+    sources:
+      - ky/vocabulary_practice/*
+      - ky/vocabulary_review/*
+      - ky/card_formats/*
+    tests:
+      - tests.contract.test_vocabulary_practice
+      - tests.contract.test_vocabulary_review
+      - tests.contract.test_card_formats
+  - name: planning
+    title: 规划与复盘
+    modules: [M11′, M19, M28]
+    sources:
+      - ky/planner/*
+      - ky/pacing/*
+      - ky/schedule/monthly_close.py
+      - ky/schedule/monthly_close_store.py
+      - ky/__main__.py
+      - data/*
+    tests:
+      - tests.contract.test_planner_port
+      - tests.contract.test_pacing_port
+      - tests.test_monthly_close
+  - name: goal-core
+    title: 每日学习：逆向核心
+    modules: [goal_daily, goal_store, goal_delivery]
+    sources:
+      - ky/goal_daily/*
+      - ky/goal_store/*
+      - ky/goal_delivery/*
+    tests:
+      - tests.contract.test_goal_daily
+      - tests.contract.test_goal_store
+      - tests.contract.test_goal_delivery
+  - name: daily-stage
+    title: 每日学习：阶段
+    modules: [M37, M42, M54]
+    sources:
+      - ky/initial_stage/*
+      - ky/stage_outline/*
+      - ky/slider_stage/*
+    tests:
+      - tests.contract.test_initial_stage
+      - tests.contract.test_stage_continuation
+      - tests.contract.test_stage_outline
+      - tests.contract.test_slider_stage
+  - name: daily-routine
+    title: 每日学习：每日编排
+    modules: [M33, M52]
+    sources:
+      - ky/today/*
+      - ky/run_notify/*
+      - prompts/*
+      - ky/__main__.py
+      - data/*
+    tests:
+      - tests.contract.test_today_port
+      - tests.contract.test_run_notify
+  - name: lesson-content
+    title: 每日学习：课程内容
+    modules: [M36, M57, M59, SW-LC01]
+    sources:
+      - ky/daily_learning_content/*
+      - ky/lesson_blocks/*
+      - ky/card_decks/*
+    tests:
+      - tests.contract.test_daily_learning_content
+      - tests.contract.test_daily_preview
+      - tests.contract.test_daily_revision
+      - tests.contract.test_lesson_blocks
+      - tests.contract.test_card_decks
+  - name: cli
+    title: 入口：命令行
+    modules: [M14]
+    sources:
+      - ky/__main__.py
+    tests:
+      - tests.test_cli
+  - name: stage-ladder
+    title: 规划与复盘：台阶与月调
+    modules: [M85]
+    sources:
+      - ky/stage_ladder/*
+    tests:
+      - tests.contract.test_stage_ladder
+  - name: goal-web
+    title: 展示：逆向核心本地只读网页
+    modules: [goal_api, goal_ui, goal_web]
+    sources:
+      - ky/goal_api/*
+      - ky/goal_ui/*
+      - ky/goal_web/*
+    tests:
+      - tests.contract.test_goal_api
+      - tests.contract.test_goal_ui
+      - tests.contract.test_goal_web

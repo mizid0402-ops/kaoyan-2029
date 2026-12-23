@@ -34,7 +34,7 @@ from typing import Mapping, Sequence
 from ky.knowledge import load_knowledge_points
 from ky.freeze.port import overdue_review_items
 from ky.models import ContractError, KaoyanConfig, ReviewItem
-from ky.storage.day_plan_store import DayPlanStore
+from ky.schedule.completion_store import CompletionStore
 from ky.workspace import Workspace
 
 __all__ = [
@@ -269,10 +269,10 @@ def _snapshot_vocabulary(
     if not vocabulary_enabled:
         return None
     if vocab_db is not None:
-        delivered = DayPlanStore(workspace.plans).delivered_words() if workspace else frozenset()
+        delivered = CompletionStore(workspace.plans).delivered_words() if workspace else frozenset()
         return _vocab_snapshot(vocab_db, delivered)
     if workspace is not None:
-        delivered = DayPlanStore(workspace.plans).delivered_words()
+        delivered = CompletionStore(workspace.plans).delivered_words()
         return _vocab_snapshot(workspace.require("reference.vocabulary_db"), delivered)
     return None
 

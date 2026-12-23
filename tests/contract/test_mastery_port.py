@@ -1,15 +1,24 @@
 from __future__ import annotations
 
+import importlib.util
+import json
+import subprocess
+import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, datetime
+from pathlib import Path
 
 from ky.knowledge import KnowledgePoint
 from ky.mastery import (
     CONSOLIDATED_MIN_DAYS,
     LEARNED_MAX_DAYS,
+    SCHEDULE_TIERS,
+    SOURCE_STATES,
     WEAK_MIN_LAPSES,
     item_level,
     mastery_gap,
+    subject_columns,
     subject_mastery,
 )
 from ky.models import ContractError, ReviewItem, ReviewSchedule
@@ -27,6 +36,66 @@ SECTION_TWO = f"{CHAPTER_TWO}.section-01"
 LEAF_C = f"{SECTION_TWO}.item-01"
 LEAF_D = f"{SECTION_TWO}.item-02"
 TRACKER = f"{SUBJECT}.goal.subject"
+
+# The pre-V4 module is loaded from this fixed commit, never from HEAD (AGENTS.md 12a):
+# after the commit that adds ``assumed_review_ids``, HEAD is the new module and the
+# comparison would silently become "new against new".
+BASELINE_COMMIT = "0a4149f"
+BASELINE_SOURCE = "ky/mastery/port.py"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _baseline_port():
+    """Import ``ky/mastery/port.py`` as it was before the V4 ``assumed`` parameter."""
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        capture = directory / "baseline_source.py"
+        # Redirect to a file instead of a pipe: the sandboxed test runner refuses pipe
+        # creation, and the file path works identically on every host.
+        with capture.open("wb") as output:
+            subprocess.run(
+                ["git", "show", f"{BASELINE_COMMIT}:{BASELINE_SOURCE}"],
+                cwd=REPO_ROOT, stdout=output, stderr=subprocess.STDOUT, check=True,
+            )
+        source = capture.read_bytes().decode("utf-8")
+        if "def item_level" not in source or "assumed_review_ids" in source:
+            raise AssertionError(
+                f"{BASELINE_COMMIT}:{BASELINE_SOURCE} is not the pre-V4 mastery module"
+            )
+        path = directory / "baseline_mastery_port.py"
+        path.write_text(source, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("mastery_port_baseline", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module
+
+
+COLUMNS_BASELINE_COMMIT = "f15d697"
+
+
+def _pre_columns_port():
+    """Load the fixed pre-columns M30 revision for the default-output comparison."""
+    with tempfile.TemporaryDirectory() as temporary:
+        path = Path(temporary) / "pre_columns_mastery_port.py"
+        with path.open("wb") as output:
+            subprocess.run(
+                ["git", "show", f"{COLUMNS_BASELINE_COMMIT}:{BASELINE_SOURCE}"],
+                cwd=REPO_ROOT, stdout=output, stderr=subprocess.STDOUT, check=True,
+            )
+        source = path.read_text(encoding="utf-8")
+        if "def subject_mastery" not in source or "consolidation_requires_exam" in source:
+            raise AssertionError(
+                f"{COLUMNS_BASELINE_COMMIT}:{BASELINE_SOURCE} is not the pre-columns port"
+            )
+        spec = importlib.util.spec_from_file_location("mastery_port_pre_columns", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module
+
+
+def _serialized(result) -> bytes:
+    """Serialize a port mapping to bytes for byte-for-byte output comparison."""
+    return json.dumps(result, ensure_ascii=False, sort_keys=False).encode("utf-8")
 
 
 def _point(point_id: str, scope: str, title: str | None = None) -> KnowledgePoint:
@@ -109,6 +178,105 @@ class MasteryPortTests(unittest.TestCase):
         self.assertEqual(result["leaves"][LEAF_A]["level"], "consolidated")
         self.assertEqual(result["leaves"][LEAF_B]["level"], "progressing")
         self.assertEqual(result["covered"], "0.5000")
+
+    def test_assumed_records_never_raise_the_tier(self) -> None:
+        long_ladder = _item(LEAF_A, interval=100, review_id="assumed-long")
+        long_fsrs = _item(LEAF_B, mode="fsrs", interval=1, stability=100,
+                          review_id="assumed-fsrs")
+        self.assertEqual(item_level(long_ladder, True, {"assumed-long"}), "learned")
+        self.assertEqual(item_level(long_fsrs, True, frozenset({"assumed-fsrs"})), "learned")
+        self.assertEqual(
+            item_level(_item(LEAF_A, interval=100, state="scheduled",
+                             review_id="assumed-long"), True, {"assumed-long"}),
+            "learned",
+        )
+        # Assumed records do not resurrect excluded states (§3).
+        self.assertIsNone(item_level(
+            _item(LEAF_A, state="suspended", review_id="assumed-long"),
+            True, {"assumed-long"},
+        ))
+        # Review IDs outside the collection keep the ordinary interval-driven tier.
+        self.assertEqual(item_level(long_ladder, True), "consolidated")
+        self.assertEqual(item_level(long_ladder, False, {"other-review"}), "progressing")
+
+    def test_subject_mastery_reports_assumed_items_as_learned_only(self) -> None:
+        items = (
+            _item(LEAF_A, interval=100, review_id="assumed-review"),
+            _item(LEAF_B, interval=100, review_id="real-review"),
+            _item(LEAF_C, interval=6, review_id="short-review"),
+        )
+        result = subject_mastery(
+            SUBJECT, _tree(), "numbered_chapters", items, None,
+            {"assumed-review", "real-review"}, {"assumed-review"},
+        )
+        self.assertEqual(result["leaves"][LEAF_A]["level"], "learned")
+        self.assertEqual(result["leaves"][LEAF_B]["level"], "consolidated")
+        self.assertEqual(result["leaves"][LEAF_C]["level"], "learned")
+        self.assertEqual(result["leaves"][LEAF_D]["level"], "unlearned")
+        self.assertEqual(result["counts"], {
+            "unlearned": 1, "learned": 2, "progressing": 0, "consolidated": 1,
+        })
+        self.assertEqual(result["ability"], "0.2500")
+        self.assertEqual(result["covered"], "0.7500")
+        # A mixed item (real completion plus assumed) cannot be reconstructed from the
+        # pure port; the caller decides. Leaving it out of the collection keeps today's
+        # §2 tier, putting it in forces ``learned`` -- M30 cannot tell the difference.
+        mixed = subject_mastery(
+            SUBJECT, _tree(), "numbered_chapters", items, None,
+            {"assumed-review", "real-review"}, (),
+        )
+        self.assertEqual(mixed["leaves"][LEAF_A]["level"], "consolidated")
+
+    def test_default_assumed_collection_matches_pre_v4_baseline(self) -> None:
+        baseline = _baseline_port()
+        matrix = (
+            (_item(LEAF_A, interval=0), False),
+            (_item(LEAF_A, interval=6), True),
+            (_item(LEAF_A, interval=7), False),
+            (_item(LEAF_A, interval=29, state="scheduled"), True),
+            (_item(LEAF_A, interval=30), False),
+            (_item(LEAF_A, interval=30), True),
+            (_item(LEAF_A, mode="fsrs", interval=1, stability=6.9), True),
+            (_item(LEAF_A, mode="fsrs", interval=1, stability=30), True),
+            (_item(LEAF_A, state="suspended"), False),
+            (_item(LEAF_A, state="retired"), True),
+        )
+        for item, passed in matrix:
+            self.assertEqual(item_level(item, passed), baseline.item_level(item, passed))
+        items = (
+            _item(LEAF_A, interval=6, review_id="a-learned"),
+            _item(LEAF_A, interval=30, state="scheduled", lapses=3,
+                  review_id="a-consolidated"),
+            _item(LEAF_B, mode="fsrs", interval=1, stability=29.9, lapses=2,
+                  review_id="b-progressing"),
+            _item(CHAPTER_ONE, interval=45, review_id="chapter-one"),
+            _item(LEAF_C, state="suspended", review_id="c-suspended"),
+            _item(TRACKER, review_id="tracker-reference"),
+            _item(f"{SUBJECT}.outside.item", state="retired",
+                  review_id="unknown-reference"),
+        )
+        inputs = (
+            (items, None, ()),
+            (items, {CHAPTER_ONE: 10}, {"chapter-one", "a-consolidated"}),
+            (items, None, {"b-progressing"}),
+            ((), None, ()),
+        )
+        for tree_items, weights, passed in inputs:
+            old = baseline.subject_mastery(
+                SUBJECT, _tree(), "numbered_chapters", tree_items, weights, passed,
+            )
+            new = subject_mastery(
+                SUBJECT, _tree(), "numbered_chapters", tree_items, weights, passed,
+            )
+            self.assertEqual(_serialized(new), _serialized(old))
+            # An explicit empty collection is the default; an unrelated assumed set
+            # must not change any output either.
+            for assumed in ((), frozenset(), {"no-such-review"}):
+                variant = subject_mastery(
+                    SUBJECT, _tree(), "numbered_chapters", tree_items, weights,
+                    passed, assumed,
+                )
+                self.assertEqual(_serialized(variant), _serialized(old))
 
     def test_subject_mastery_inheritance_weights_and_reference_classes(self) -> None:
         items = (
@@ -233,6 +401,12 @@ class MasteryPortTests(unittest.TestCase):
             item_level(_item(LEAF_A), 1)
         self.assertEqual(caught.exception.path, "past_question_passed")
         with self.assertRaises(ContractError) as caught:
+            item_level(_item(LEAF_A), False, "review-1")
+        self.assertEqual(caught.exception.path, "assumed_review_ids")
+        with self.assertRaises(ContractError) as caught:
+            item_level(_item(LEAF_A), False, [""])
+        self.assertEqual(caught.exception.path, "assumed_review_ids[0]")
+        with self.assertRaises(ContractError) as caught:
             subject_mastery(SUBJECT, _tree(), "unknown", (), None, ())
         self.assertEqual(caught.exception.path, "grammar")
         with self.assertRaises(ContractError) as caught:
@@ -248,6 +422,12 @@ class MasteryPortTests(unittest.TestCase):
             subject_mastery(SUBJECT, _tree(), "numbered_chapters", (), None, "review-1")
         self.assertEqual(caught.exception.path, "past_question_passed")
         with self.assertRaises(ContractError) as caught:
+            subject_mastery(SUBJECT, _tree(), "numbered_chapters", (), None, (), None)
+        self.assertEqual(caught.exception.path, "assumed_review_ids")
+        with self.assertRaises(ContractError) as caught:
+            subject_mastery(SUBJECT, _tree(), "numbered_chapters", (), None, (), [1])
+        self.assertEqual(caught.exception.path, "assumed_review_ids[0]")
+        with self.assertRaises(ContractError) as caught:
             mastery_gap([], datetime(2026, 1, 1), None)
         self.assertEqual(caught.exception.path, "today")
         with self.assertRaises(ContractError) as caught:
@@ -257,6 +437,200 @@ class MasteryPortTests(unittest.TestCase):
             mastery_gap([{"subject_id": "alpha", "ability": 0.5}],
                         date(2026, 1, 1), None)
         self.assertEqual(caught.exception.path, "subjects[0].ability")
+
+    def test_default_output_matches_fixed_pre_columns_baseline_byte_for_byte(self) -> None:
+        baseline = _pre_columns_port()
+        items = (
+            _item(LEAF_A, interval=6, review_id="a-learned"),
+            _item(LEAF_A, interval=30, state="scheduled", lapses=3, review_id="a-consolidated"),
+            _item(CHAPTER_ONE, mode="fsrs", stability=30, lapses=2, review_id="chapter-one"),
+            _item(LEAF_C, state="suspended", review_id="c-suspended"),
+            _item(TRACKER, review_id="tracker-reference"),
+            _item(f"{SUBJECT}.outside.item", state="retired", review_id="unknown-reference"),
+        )
+        for item in items:
+            for passed in (False, True):
+                for assumed in ((), {item.review_id}):
+                    args = (item, passed, assumed)
+                    self.assertEqual(
+                        _serialized(item_level(*args)), _serialized(baseline.item_level(*args)),
+                    )
+        cases = (
+            (items, None, (), ()),
+            (items, {CHAPTER_ONE: 10}, {"chapter-one", "a-consolidated"}, {"a-consolidated"}),
+            ((), None, (), ()),
+        )
+        for case in cases:
+            args = (SUBJECT, _tree(), "numbered_chapters", *case)
+            self.assertEqual(
+                _serialized(subject_mastery(*args)), _serialized(baseline.subject_mastery(*args)),
+            )
+
+    def test_exam_gate_can_be_waived_but_assumed_items_stay_learned(self) -> None:
+        stable = _item(LEAF_A, interval=30)
+        assumed = _item(LEAF_B, mode="fsrs", stability=40)
+        assumed_ids = {assumed.review_id}
+        self.assertEqual(item_level(stable, False, consolidation_requires_exam=False),
+                         "consolidated")
+        self.assertEqual(
+            item_level(assumed, False, assumed_ids, consolidation_requires_exam=False), "learned",
+        )
+        result = subject_mastery(
+            SUBJECT, _tree(), "numbered_chapters", (stable, assumed), None, (), assumed_ids,
+            consolidation_requires_exam=False,
+        )
+        self.assertEqual(result["leaves"][LEAF_A]["level"], "consolidated")
+        self.assertEqual(result["leaves"][LEAF_B]["level"], "learned")
+
+        with self.assertRaises(ContractError) as caught:
+            item_level(stable, False, consolidation_requires_exam=0)
+        self.assertEqual(caught.exception.path, "consolidation_requires_exam")
+        with self.assertRaises(ContractError) as caught:
+            subject_mastery(
+                SUBJECT, _tree(), "numbered_chapters", (), None, (),
+                consolidation_requires_exam=0,
+            )
+        self.assertEqual(caught.exception.path, "consolidation_requires_exam")
+
+
+class SubjectColumnsTests(unittest.TestCase):
+    def test_textbook_only_inherits_exercise_evidence_and_has_no_exam_source(self) -> None:
+        chapter = _item(CHAPTER_ONE, interval=10)
+        exam = _item(LEAF_C, interval=40)
+        items = (chapter, _item(LEAF_A), exam)
+        args = (SUBJECT, _tree(), "numbered_chapters", items, "textbook_only")
+        exercise_ids = {chapter.review_id}
+        result = subject_columns(
+            *args, exercise_passed=exercise_ids, past_question_passed={exam.review_id},
+        )
+        self.assertEqual(result, subject_columns(
+            *args, exercise_passed=exercise_ids, past_question_passed=(),
+        ))
+        self.assertEqual(set(result), {
+            "subject_id", "question_source", "leaves", "counts", "weak_leaves",
+            "unknown_refs", "tracker_refs", "excluded_refs",
+        })
+        self.assertEqual(result["subject_id"], SUBJECT)
+        self.assertEqual(result["question_source"], "textbook_only")
+        leaves = result["leaves"]
+        self.assertEqual(list(leaves), [LEAF_A, LEAF_B, LEAF_C, LEAF_D])
+        verified_leaves = (LEAF_A, LEAF_B)
+        for leaf, row in leaves.items():
+            expected = "verified" if leaf in verified_leaves else "unverified"
+            self.assertEqual(row["textbook"], expected)
+            self.assertEqual(row["exam"], "no_source")
+        self.assertEqual(result["counts"]["textbook"], {
+            "no_source": 0, "unverified": len(leaves) - len(verified_leaves),
+            "verified": len(verified_leaves),
+        })
+        self.assertEqual(result["counts"]["exam"], {
+            "no_source": len(leaves), "unverified": 0, "verified": 0,
+        })
+
+    def test_partial_recall_keeps_review_evidence_in_its_own_column(self) -> None:
+        exercise = _item(LEAF_A)
+        exam = _item(LEAF_C, state="scheduled")
+        foreign = replace(_item(LEAF_D), subject_id="other-subject")
+        result = subject_columns(
+            SUBJECT, _tree(), "numbered_chapters", (exercise, exam, foreign), "partial_recall",
+            exercise_passed={exercise.review_id, foreign.review_id, "missing-review"},
+            past_question_passed={exam.review_id, foreign.review_id},
+        )
+        self.assertEqual(
+            {leaf: (row["textbook"], row["exam"]) for leaf, row in result["leaves"].items()},
+            {
+                LEAF_A: ("verified", "unverified"), LEAF_B: ("unverified", "unverified"),
+                LEAF_C: ("unverified", "verified"), LEAF_D: ("unverified", "unverified"),
+            },
+        )
+
+    def test_quiz_answers_evidence_and_reference_order_without_schedule_changes(self) -> None:
+        review_unknown = f"{SUBJECT}.outside.review"
+        quiz_unknown = f"{SUBJECT}.outside.quiz"
+        quiz_tracker = f"{SUBJECT}.other_goal.subject"
+        items = (_item(review_unknown), _item(TRACKER))
+        answers = (
+            {"point_id": CHAPTER_ONE, "source": "adapted", "subject_id": "ignored"},
+            {"point_id": LEAF_C, "source": "past_question"},
+            {"point_id": quiz_unknown, "source": "adapted"},
+            {"point_id": review_unknown, "source": "past_question"},
+            {"point_id": quiz_unknown, "source": "past_question"},
+            {"point_id": quiz_tracker, "source": "past_question"},
+            {"point_id": TRACKER, "source": "adapted"},
+        )
+        result = subject_columns(
+            SUBJECT, (*_tree(), _point(quiz_tracker, "subject")), "numbered_chapters",
+            items, "partial_recall", exercise_passed=(), past_question_passed=(),
+            quiz_correct=answers,
+        )
+        self.assertEqual(result["unknown_refs"], [review_unknown, quiz_unknown])
+        self.assertEqual(result["tracker_refs"], [TRACKER, quiz_tracker])
+        self.assertEqual(
+            {leaf: (row["textbook"], row["exam"]) for leaf, row in result["leaves"].items()},
+            {
+                LEAF_A: ("verified", "unverified"), LEAF_B: ("verified", "unverified"),
+                LEAF_C: ("unverified", "verified"), LEAF_D: ("unverified", "unverified"),
+            },
+        )
+        self.assertEqual({row["schedule"] for row in result["leaves"].values()}, {"unlearned"})
+
+    def test_schedule_uses_nearest_group_and_excludes_suspended_evidence(self) -> None:
+        stable = _item(LEAF_C, interval=1, mode="fsrs", stability=40)
+        suspended = _item(LEAF_D, interval=40, state="suspended", lapses=3)
+        items = (
+            _item(LEAF_A, interval=3, lapses=1),
+            _item(LEAF_A, interval=40, lapses=3),
+            _item(CHAPTER_ONE, interval=10, lapses=2),
+            stable, suspended,
+        )
+        args = (SUBJECT, _tree(), "numbered_chapters", items, "partial_recall")
+        result = subject_columns(
+            *args, exercise_passed={suspended.review_id}, past_question_passed=(),
+        )
+        expected = {
+            LEAF_A: ("learned", 3, True), LEAF_B: ("progressing", 2, True),
+            LEAF_C: ("stable", 0, False), LEAF_D: ("unlearned", 0, False),
+        }
+        self.assertEqual(
+            {leaf: (row["schedule"], row["lapses"], row["weak"])
+             for leaf, row in result["leaves"].items()},
+            expected,
+        )
+        self.assertEqual(result["weak_leaves"], [leaf for leaf, row in expected.items() if row[2]])
+        self.assertEqual(result["excluded_refs"], [suspended.review_id])
+        self.assertEqual(result["leaves"][LEAF_D]["textbook"], "unverified")
+        self.assertEqual(tuple(result["counts"]["schedule"]), SCHEDULE_TIERS)
+        self.assertEqual(result["counts"]["schedule"], {
+            tier: sum(row[0] == tier for row in expected.values()) for tier in SCHEDULE_TIERS
+        })
+        for column in ("textbook", "exam"):
+            self.assertEqual(tuple(result["counts"][column]), SOURCE_STATES)
+        assumed = subject_columns(
+            *args, exercise_passed=(), past_question_passed=(),
+            assumed_review_ids={stable.review_id},
+        )
+        self.assertEqual(assumed["leaves"][LEAF_C]["schedule"], "learned")
+        self.assertEqual(assumed["leaves"][LEAF_C]["textbook"], "unverified")
+        self.assertEqual(assumed["leaves"][LEAF_C]["exam"], "unverified")
+
+    def test_columns_reject_invalid_source_and_quiz_rows_with_paths(self) -> None:
+        args = (SUBJECT, _tree(), "numbered_chapters", ())
+        cases = (
+            ("full_exam", (), "question_source"),
+            ("partial_recall", (None,), "quiz_correct[0].point_id"),
+            ("partial_recall", ({"source": "adapted"},), "quiz_correct[0].point_id"),
+            ("partial_recall", ({"point_id": LEAF_A},), "quiz_correct[0].source"),
+            ("partial_recall", ({"point_id": LEAF_A, "source": "exercise"},),
+             "quiz_correct[0].source"),
+        )
+        for source, answers, path in cases:
+            with self.subTest(source=source, answers=answers):
+                with self.assertRaises(ContractError) as caught:
+                    subject_columns(
+                        *args, source, exercise_passed=(), past_question_passed=(),
+                        quiz_correct=answers,
+                    )
+                self.assertEqual(caught.exception.path, path)
 
 
 if __name__ == "__main__":

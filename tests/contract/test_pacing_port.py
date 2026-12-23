@@ -26,12 +26,12 @@ from ky.pacing.cli import _read_previous
 from ky.schedule.completion import CompletionEvent, ReviewCompletion
 from ky.schedule.longitudinal import DayPlan
 from ky.schedule.planning import Phase, RoutePlan, validate_route_plan
-from ky.storage.day_plan_store import DayPlanStore
+from ky.schedule.completion_store import CompletionStore
 from ky.storage.review_shards import ReviewShardStore
-from ky.storage.route_store import RoutePlanStore
+from ky.plan_store.route import RoutePlanStore
 from ky.workspace import WORKSPACE_FILENAME, load_workspace
 from tests._baseline_harness import (
-    ProcessResult, compare_runs, fixed_source, load_isolated, output_tree,
+    ProcessResult, compare_runs, fixed_source, legacy_storage_imports, load_isolated, output_tree,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -150,9 +150,11 @@ class PacingSettingsContractTests(unittest.TestCase):
                          PacingCycle(date(2026, 12, 1), date(2027, 1, 1)))
 
     def test_boundary_starts_match_fixed_baseline_cycles(self) -> None:
-        source = fixed_source(ROOT, "a1e83d9", "ky/pacing/port.py",
+        commit = "a1e83d9"
+        source = fixed_source(ROOT, commit, "ky/pacing/port.py",
                               lambda raw: b"invalid start for first cadence kind" in raw)
-        old = load_isolated(source, "pacing_port")
+        with legacy_storage_imports(ROOT, "day_plan_store"):
+            old = load_isolated(source, "pacing_port")
         cadences = ([{"kind": "half_month", "until": "2026-12-01"}, {"kind": "month"}],
                     [{"kind": "month"}], [{"kind": "half_month"}],
                     [{"kind": "month", "until": "2027-02-01"}, {"kind": "half_month"}])
@@ -361,7 +363,7 @@ class PacingWorkspaceContractTests(unittest.TestCase):
 class PacingReportContractTests(unittest.TestCase):
     def test_completion_storage_writes_legacy_v2_or_v3_for_value(self) -> None:
         with tempfile.TemporaryDirectory() as name:
-            store = DayPlanStore(name)
+            store = CompletionStore(name)
             old = CompletionEvent(date(2026, 10, 1))
             old_path = Path(store.write_completion_event(old).path)
             self.assertIn(b"schema_version: 2\n", old_path.read_bytes())
@@ -411,7 +413,7 @@ class PacingReportContractTests(unittest.TestCase):
         before_split["reference_source_note"] = report["reference_source_note"]
         before_split.pop("report_hash")
         before_split["report_hash"] = hashlib.sha256(
-            __import__("ky.planner.port", fromlist=["canonical_json_bytes"])
+            __import__("ky.file_io.canonical_json", fromlist=["canonical_json_bytes"])
             .canonical_json_bytes(before_split)).hexdigest()
         self.assertEqual(report, before_split)
         class OneDayTimetable:
@@ -442,7 +444,7 @@ class PacingReportContractTests(unittest.TestCase):
         without_hash = dict(report)
         digest = without_hash.pop("report_hash")
         self.assertEqual(digest, hashlib.sha256(
-            __import__("ky.planner.port", fromlist=["canonical_json_bytes"])
+            __import__("ky.file_io.canonical_json", fromlist=["canonical_json_bytes"])
             .canonical_json_bytes(without_hash)).hexdigest())
         with tempfile.TemporaryDirectory() as name:
             target = report_path(name, cycle.end.isoformat())
@@ -451,7 +453,7 @@ class PacingReportContractTests(unittest.TestCase):
             changed_sources = dict(report, sources={"changed": "b" * 64})
             changed_sources.pop("report_hash")
             changed_sources["report_hash"] = hashlib.sha256(
-                __import__("ky.planner.port", fromlist=["canonical_json_bytes"])
+                __import__("ky.file_io.canonical_json", fromlist=["canonical_json_bytes"])
                 .canonical_json_bytes(changed_sources)).hexdigest()
             again = write_report_once(target, changed_sources)
             self.assertEqual(again, stored)
@@ -589,9 +591,9 @@ class PacingCliContractTests(unittest.TestCase):
         from io import StringIO
 
         from ky.pacing.submit import _route_state
-        from ky.planner.port import canonical_json_bytes
+        from ky.file_io.canonical_json import canonical_json_bytes
         from ky.schedule.planning import route_plan_to_mapping
-        from ky.storage.route_store import RoutePlanStore
+        from ky.plan_store.route import RoutePlanStore
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -716,7 +718,7 @@ class PacingCliContractTests(unittest.TestCase):
             doc["state"]["availability"] = "data/availability.yaml"
             (root / WORKSPACE_FILENAME).write_text(yaml.safe_dump(doc, sort_keys=False),
                                                   encoding="utf-8")
-            DayPlanStore(root / "data/plans").write_completion_event(
+            CompletionStore(root / "data/plans").write_completion_event(
                 CompletionEvent(date(2026, 10, 1)))
             queue_store = ReviewShardStore(root / "data/queue")
             queue_store.write(load_review_items(REVIEWS))
@@ -897,7 +899,7 @@ class PacingCliContractTests(unittest.TestCase):
             for route_file in (root / "data/routes").glob("*"):
                 if route_file.is_file():
                     route_file.unlink()
-            from ky.storage.day_plan_store import StorageError
+            from ky.file_io.records import StorageError
 
             combined = StringIO()
             with patch("ky.pacing.submit.load_workspace", return_value=registered_workspace), \

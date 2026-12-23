@@ -4,6 +4,9 @@
 > 本文件是**与实现语言无关**的规格；Python 实现是 `ky/workspace.py`，契约测试是 `tests/contract/test_workspace.py`。
 > 任何替换实现（别的语言、别的加载器）只要满足本文件就能接上。
 > 审阅：gpt-6-sol 第 44 轮（`review/rounds/round-44-workspace-spec-codex.md`），采纳与否见 §9。
+> 修订（2026-11-10，M50-A2）：`settings` 增可选键 `settings.question_ai_command`（§2.1、§2.6、属性列表），与 `settings.daily_ai_command` 同类；旧注册表缺该键时行为不变。
+> 修订（2026-11-12，M52）：`settings` 增可选键 `settings.notify_script`（§2.1、§2.6、属性列表），与 `settings.question_ai_command` 同类；旧注册表缺该键时行为不变。
+> 修订（2026-11-28，M56）：增加可选 `settings.lesson_figure_command` 与 `state.lesson_figures`。
 
 ## 1. 职责
 
@@ -15,6 +18,9 @@
 - 它**只登记路径**，不读取、不校验被登记文件的内容（那是各自端口的事）。
 
 ## 2. 文件格式
+
+可选状态目录 `state.initial_stage` 由 M37 使用；登记它不要求 M37 数据已存在，真实路径可仅写在
+`kaoyan.workspace.local.yaml`。该键与其他 `state.*` 路径遵循相同的工作区边界和类型校验。
 
 UTF-8 YAML，顶层是映射。
 
@@ -97,10 +103,12 @@ projection: data/projections/kaoyan_projection.sqlite
 | `reference.exam_indexes` | 映射 科目→非空路径列表(F) | 是 | 键 ∈ `subjects`；同一路径不得出现两次（跨科目也不行） |
 | `reference.paper_shapes` | 映射 科目→路径(F) | 否 | 键 ∈ `subjects`；未登记 = 该科暂无卷面登记 |
 | `reference.timetable_schools` | 映射 学校 ID→路径(F) | 否 | ID 匹配 `^[a-z][a-z0-9_]*$`；未登记 = 空映射 |
-| `reference.topic_weights` | 路径(F) | 是 | |
+| `reference.topic_weights` | 路径(F) | 有科目启用 `weighted_mastery` 时 | 考频权重 |
 | `reference.weight_batches` | 路径(F) | 否 | 未登记 = 暂无题→知识点聚合批次清单 |
-| `reference.vocabulary_db` | 路径(F) | 是 | |
+| `reference.vocabulary_db` | 路径(F) | 有科目启用 `vocabulary` 时 | 默认词库 |
+| `reference.card_sources` | 映射 | 否 | 缺省空；按科目、卡片格式登记词库或概念卡册 |
 | `reference.ledger` | 路径(F) | 是 | |
+| `reference.lesson_block_library` | 路径(F) | 否 | M57 课程板块库；未登记 = 无板块库 |
 | `supplementary` | 映射 名称→视图 | 否 | 缺省 = 空；名称匹配 `^[a-z][a-z0-9_]*$` |
 | `supplementary.<名>.kind` | 枚举 | 是 | 见 §2.4 |
 | `supplementary.<名>.subject` | 字符串 | 是 | ∈ `subjects` |
@@ -110,14 +118,41 @@ projection: data/projections/kaoyan_projection.sqlite
 | `products` | 映射 名称→路径(D) | 否 | 名称匹配 `^[a-z][a-z0-9_]*$` |
 | `settings.exam_config` | 路径(F) | 否 | |
 | `settings.pacing` | 路径(F) | 否 | M28 周期设置；个人文件通常通过 §2.6 本地补充注册 |
+| `settings.preferences` | 路径(F) | 否 | M63 个人偏好；新核心要求登记，旧系统不读 |
+| `settings.ai_draft_profiles` | 路径(F) | 否 | M74 AI 起草执行档，见 `contracts/ai_draft.md`；不登记仍可手填 |
+| `settings.daily_ai_command` | 路径(F) | 否 | M47 每日运行器调用的 AI 包装脚本（`contracts/daily_run.md`）；个人配置，通常本地补充登记 |
+| `settings.question_ai_command` | 路径(F) | 否 | M47 补题步骤调用的 AI 包装脚本（M50-A2，`contracts/daily_run.md` "补题步骤"）；个人配置，通常本地补充登记 |
+| `settings.lesson_figure_command` | 路径(F) | 否 | M47 配图步骤脚本（M56，`contracts/daily_run.md`）；登记即启用 |
+| `settings.site_pull_script` | 路径(F) | 否 | M47 拉取脚本（`<脚本> pull`）；同上 |
+| `settings.site_release_script` | 路径(F) | 否 | M47 发布脚本（`<脚本> --date D`）；同上 |
+| `settings.notify_script` | 路径(F) | 否 | M52 运行通知脚本（`contracts/run_notify.md`）；个人配置，通常本地补充登记 |
 | `state.review_queue` | 路径(D) | 是 | `ReviewShardStore` 根目录 |
 | `state.plans` | 路径(D) | 是 | `DayPlanStore` 根目录 |
 | `state.availability` | 路径(F) | 否 | 登记即必须存在，格式见 `contracts/availability.md` |
 | `state.routes` | 路径(D) | 否 | |
 | `state.timetable` | 路径(F) | 否 | 登记即必须存在；格式见 `contracts/timetable.md` |
 | `state.question_bank` | 路径(D) | 否 | M31 改编题库目录（个人数据，写在本地补充文件）；格式见 `contracts/question_bank.md` §3 |
+| `state.learning_notes` | 路径(D) | 否 | M34 自然语言原文与解读历史；个人数据，本地补充登记 |
+| `state.vocabulary_review` | 路径(D) | 否 | M41 逐词事件与确认批次；个人数据，本地补充登记 |
+| `state.lesson_figures` | 路径(D) | 否 | M56 图片及每日清单存储目录；个人数据 |
+| `state.unit_landings` | 路径(D) | 否 | M64 落地清单及完成记录目录；通过 `write_target` 取得 |
+| `state.learner_profile` | 路径(D) | 否 | 独立学习者画像目录；通过 `write_target` 取得 |
+| `state.stage_outlines` | 路径(D) | 否 | M42 阶段分日原版与日修订；个人数据，本地补充登记 |
+| `state.timetable_changes` | 路径(D) | 否 | M43 单次课程移动事件与备份；个人数据，本地补充登记 |
+| `state.slider_plans` | 路径(D) | 否 | M54 滑块计划（只写一次）；未登记 = 不存在滑块阶段；个人数据，本地补充登记 |
+| `state.content_sequences` | 路径(D) | 否 | M68 内容序列目录；未登记时仍可加载工作区；允许本地补充登记 |
+| `state.stage_calendar` | 路径(D) | 否 | M70 阶段日历、计划与收尾快照目录；未登记时仍可加载工作区；允许本地补充登记 |
+| `state.daily_lessons` | 路径(D) | 否 | M76 每日课块目录；未登记时只读端口返回空、落地报契约错误；允许本地补充登记 |
+| `state.daily_reviews` | 路径(D) | 否 | M80 每日复习单目录；未登记时只读端口返回空、落地报契约错误；允许本地补充登记 |
+| `state.card_batches` | 路径(D) | 否 | M77 卡片批快照和发放指针目录；通过 `write_target` 取得，允许本地补充登记 |
+| `state.stage_lesson_layouts` | 路径(D) | 否 | M57 阶段板块快照写入目录；可在本地补充登记 |
+| `state.site_releases` | 路径(D) | 否 | M45 发布包目录（只读）：prepare 只读取，不写入；个人数据，本地补充登记 |
+| `state.diagnostics` | 路径(D) | 否 | M35 接入 / 月度诊断会话、作答与阶段方案；个人数据，本地补充登记 |
 | `staging` | 路径(D) | 是 | |
 | `projection` | 路径(F) | 是 | 投影 SQLite 输出文件 |
+
+`topic_weights` 和 `vocabulary_db` 必填随科目能力决定（G1）。省略时相应属性为 `None`，
+`require` 报 `not registered`；登记时仍按路径(F)解析，不论有无对应能力。
 
 - **未知字段一律拒绝**（任何层级），错误带字段路径，例如 `reference.vocab_db: unknown field`。
 - **重复键一律拒绝**（任何层级；YAML 默认"后者覆盖"会静默丢值）。
@@ -125,6 +160,16 @@ projection: data/projections/kaoyan_projection.sqlite
 - 错误**文案**不属于规格（不同实现可不同）；**字段路径**属于规格，契约测试断言它（精确相等，列表项带 `[index]`）。
 - 无法定位到字段的错误（YAML 语法错误、非 UTF-8）字段路径为**空串**，即文件级错误。
 - 路径去重按所在文件系统的同一文件语义：Windows 上大小写不同的两个写法视为同一路径。
+
+`reference.card_sources.<科目>.vocabulary_v1` 为 `{path, resource_prefix, source_tier, legacy_delivery?}`。
+科目须已登记且启用 `vocabulary`。`path` 是相对工作区根的 SQLite 文件路径（F）；
+`resource_prefix` 匹配 `^[a-z0-9][a-z0-9-]*$`，不得跨科重复。`source_tier` 是非空文本，取值由 M2
+登记台账时校验；`legacy_delivery` 是布尔值，缺省 `false`，最多一科显式登记 `true`。未知字段报带路径的契约错误。
+启用 `vocabulary` 时 `reference.vocabulary_db` 仍必填，供未登记本科词库时回退，
+也继续服务 M12 与投影等旧读方。
+
+P4c1-1：`reference.card_sources.<科目>.concept_v1` 只接受 `{path}`，指向 M59 YAML 卡册（F）。
+科目只须已登记，不要求 `features`。未知字段、其他卡源格式报带字段路径的契约错误。
 
 ### 2.2 路径语法（被登记路径）
 
@@ -148,9 +193,10 @@ projection: data/projections/kaoyan_projection.sqlite
 
 ### 2.4 补充视图的 kind
 
-| kind | 必需角色（恰好这些） | 语义 |
+| kind | 必需 / 可选角色 | 语义 |
 |---|---|---|
 | `cross_year_tree` | `tree`、`agreement` | `tree` 是 `subject` 生效树的**超集**（生效 ID ⊆ 补充 ID），多出的节点是非当年生效的旧年节点；`agreement` 是**对 `tree` 的**逐节点注记 |
+| `textbook_tree` | 必需：`tree`；可选：`mapping` | `tree` 是该科某本教材的知识树，不是生效树，不参与内容序列、掌握度或复习；`mapping` 是教材—大纲对照（格式由 J4-4 定义）。每本书可登记一个视图。 |
 
 跨大纲版本的增删改由 `reference.syllabus_versions` 和版本映射文件表达；`cross_year_tree` 只用于生效树的超集视图，表示同一批节点的跨年来源，不承担版本迁移。
 
@@ -180,6 +226,26 @@ subjects:
 | `.tree_grammar` | 枚举 | 该科在 `reference.knowledge_trees` 登记了树时必填 | 知识点 ID 的层级 / 编号语法，取值见下表 |
 | `.domain_segment` | 布尔 | 否（缺省 false） | 为 true 时，ID 第二段是该科的"分域"（如 cs408 的 ds/co/os/cn），投影单列 `domain`，不当作科目 |
 | `.features` | 字符串列表 | 否（缺省空） | 可选模块开关：`vocabulary`（英语词汇通道）、`weighted_mastery`（M30 掌握度按 `reference.topic_weights` 加权，`contracts/mastery.md` §4）。未知值 → 违约 |
+| `.study_mode` | 字符串 | 否（缺省 `lesson`） | `lesson` 带正文；`cards` 只背卡片。其他值报 `unknown study mode`（用户 2026-11-30） |
+| `.aliases` | 非空字符串列表 | 否（缺省 `[]`） | 科目别名；解析为 `SubjectProfile.aliases` 元组，不改变科目 ID 或显示名 |
+| `.cards` | 字符串 | 仅 `study_mode: cards` 必填，`lesson` 不允许 | `vocabulary` 要求 `features` 含 `vocabulary`；`concept` 预留，报 `card kind not implemented yet`；其他值报 `unknown card kind`（用户 2026-11-30） |
+| `.lesson_blocks` | 非空字符串列表 | 否 | 有序且不重复；M0 只验形状，M57 核对板块 ID；未写时用板块库默认选单 |
+| `.question_source` | 枚举 | 否（缺省 `full_exam`） | 真题和练习来源，取值见下文 |
+
+`full_exam` 表示有完整真题，`partial_recall` 表示只有回忆片段，
+`textbook_only` 表示只有教材练习。其他字符串报 `unknown question source`，
+字段路径为 `subjects.<id>.question_source`。取题时 `full_exam` 要求登记真题索引，
+`partial_recall` 只在登记了回忆题索引时读，`textbook_only` 不读索引且不纳入诊断。
+见 [M24 按题源](check_questions.md#按题源)和 [M35 诊断](diagnostics.md)；
+掌握度分栏另见 [M30](mastery.md)。登记时不限制 `study_mode` 或是否登记真题索引。
+
+```text
+科目
+├── 带正文（lesson，默认；也可带词卡）
+└── 只背卡片（cards）
+    ├── 词卡（vocabulary）
+    └── 概念卡（concept，预留）
+```
 
 **树语法是代码提供的策略，科目档案只做选择**（拼图原则 D7：新科目若能用现有语法，只改数据；需要新语法时新增一个策略模块，不改已有的）：
 
@@ -215,9 +281,26 @@ schema_version 1 的注册表不再接受（本仓库只有一份注册表，随
   |---|---|---|
   | `reference.timetable_schools` | 映射 学校 ID → 路径(F) | 同 §2.1 |
   | `settings.exam_config`、`settings.pacing` | 路径(F) | 同 §2.1 |
+  | `settings.preferences` | 路径(F) | 同 §2.1；可将个人值留在本地补充文件中 |
+  | `settings.ai_draft_profiles` | 路径(F) | 同 §2.1；可在本地补充文件中登记 |
+  | `settings.daily_ai_command`、`settings.question_ai_command`、`settings.lesson_figure_command`、`settings.site_pull_script`、`settings.site_release_script` | 路径(F) | 同 §2.1；M47 外部脚本，指向的是文件而不是目录 |
+  | `settings.notify_script` | 路径(F) | 同 §2.1；M52 通知脚本，指向的是文件 |
   | `state.availability` | 路径(F) | 同 §2.1 |
   | `state.timetable` | 路径(F) | 同 §2.1 |
   | `state.question_bank` | 路径(D) | 同 §2.1 |
+  | `state.learning_notes`、`state.diagnostics` | 路径(D) | 同 §2.1；M34 / M35 个人数据 |
+  | `state.vocabulary_review` | 路径(D) | 同 §2.1；M41 个人数据 |
+  | `state.lesson_figures` | 路径(D) | 同 §2.1；M56 个人数据 |
+  | `state.unit_landings` | 路径(D) | 同 §2.1；M64 可恢复落地目录 |
+  | `state.learner_profile` | 路径(D) | 同 §2.1；独立学习者画像目录 |
+  | `state.daily_lessons` | 路径(D) | 同 §2.1；M76 每日课块目录 |
+  | `state.daily_reviews` | 路径(D) | 同 §2.1；M80 每日复习单目录 |
+  | `state.card_batches` | 路径(D) | 同 §2.1；M77 批快照和发放指针目录 |
+  | `state.stage_outlines` | 路径(D) | 同 §2.1；M42 个人阶段大纲 |
+  | `state.timetable_changes` | 路径(D) | 同 §2.1；M43 单次课程调课，本地个人数据 |
+  | `state.slider_plans` | 路径(D) | 同 §2.1；M54 滑块计划，本地个人数据 |
+  | `state.stage_lesson_layouts` | 路径(D) | 同 §2.1；M57 阶段板块快照，本地个人数据 |
+  | `state.site_releases` | 路径(D) | 同 §2.1；M45 发布包目录（prepare 只读），本地个人数据 |
 
 - **只增不改**：本地文件里出现的任一键（对映射键是整个键，如 `reference.timetable_schools`）若主注册表也登记了 → 违约，路径 `local.<键>`。
   不合并映射、不覆盖，避免同一键两处都写时说不清以谁为准。
@@ -256,8 +339,9 @@ schema_version 1 的注册表不再接受（本仓库只有一份注册表，随
 ## 4. 存在性
 
 - **加载只校验格式与路径语法，不检查被登记物是否存在**；加载是纯读，不创建目录、不写文件。
-- 写入目标通过 `write_target(key)` 获取：只接受 `state.review_queue`、`state.plans`、
-  `state.availability`、`state.routes`、`state.timetable`、`state.question_bank`、`staging`、`projection`。未登记（含可选键未填）报
+- 写入目标通过 `write_target(key)` 获取，例如 `state.review_queue`、`state.plans`、
+  `state.availability`、`state.routes`、`state.timetable`、`state.question_bank`、
+  `state.stage_lesson_layouts`、`staging`、`projection`。未登记（含可选键未填）报
   `not registered`；目标路径经 `resolve(strict=False)` 跟随已存在部分的符号链接 / junction 后，
   若落在 `Workspace.root` 外则报 `resolves outside the workspace`。该方法不要求目标存在，
   不创建目录或文件；目标已存在时还会按 §2.1 的 F / D 类型校验，类型不符报
@@ -267,11 +351,12 @@ schema_version 1 的注册表不再接受（本仓库只有一份注册表，随
   2. 路径不存在 → `registered file does not exist: <解析后路径>`；
   3. 类型错（F 字段指向目录或反之）→ `expected a file` / `expected a directory`；
   4. 解析后的真实路径（跟随符号链接 / junction）落在 `Workspace.root` 之外 → `resolves outside the workspace`。
+  `state.site_releases` 是唯一可 `require()` 的 `state.*` 键（只读发布包目录，按 D 校验），其余 `state.*` 见最后一条。
 - **缺失策略由消费方定义**，并写进消费方的规格：
   - 快照：未登记树的科目显示"无树"（合法）；已登记但缺失 → 违约。
   - 投影、索引校验器：任一登记输入缺失 → 违约；**不得**静默跳过后产出"成功"的投影。
   - 测试：缺失的是 gitignore 的资料层文件时可以 skip 并提示；**生产运行不得以 skip 代替失败**。
-- `state.*`、`staging`、`projection` 是写入目标，由写入方负责创建，不走 `require`。
+- `state.*`（`state.site_releases` 除外，它是只读发布包目录）、`staging`、`projection` 是写入目标，由写入方负责创建，不走 `require`。
 
 ## 5. 输入指纹
 
@@ -298,6 +383,17 @@ class SyllabusVersions:
     mappings: tuple[Path, ...]            # 版本映射文件
 
 @dataclass(frozen=True)
+class CardSource:
+    path: Path                            # 解析后的绝对路径
+    resource_prefix: str
+    source_tier: str
+    legacy_delivery: bool
+
+@dataclass(frozen=True)
+class ConceptCardSource:
+    path: Path                            # 解析后的绝对路径
+
+@dataclass(frozen=True)
 class Workspace:
     source: Path                          # 注册表文件的绝对路径
     root: Path                            # source.parent
@@ -306,15 +402,21 @@ class Workspace:
     knowledge_trees: Mapping[str, Path]
     syllabus_versions: Mapping[str, SyllabusVersions]
     exam_indexes: Mapping[str, tuple[Path, ...]]
-    topic_weights: Path
+    topic_weights: Path | None
     timetable_schools: Mapping[str, Path]       # 只读；学校 ID → 档案文件
     weight_batches: Path | None
-    vocabulary_db: Path
+    vocabulary_db: Path | None
+    card_sources: Mapping[str, Mapping[str, CardSource | ConceptCardSource]]  # 只读
     ledger: Path
     supplementary: Mapping[str, SupplementaryView]
     raw_root: Path
     products: Mapping[str, Path]
     exam_config: Path | None
+    daily_ai_command: Path | None               # M47 脚本键（均可选；`require("settings.<键>")` 按 F 校验）
+    question_ai_command: Path | None            # M50-A2 补题步骤的 AI 脚本键（同上）
+    site_pull_script: Path | None
+    site_release_script: Path | None
+    notify_script: Path | None                  # M52 通知脚本键（可选；同上）
     review_queue: Path
     plans: Path
     availability: Path | None
@@ -323,10 +425,13 @@ class Workspace:
     staging: Path
     projection: Path
     local_sha256: str | None                    # §2.6 本地补充文件原始字节的哈希；无文件为 None
+    preferences: Path | None = None            # M63 `settings.preferences`
+    ai_draft_profiles: Path | None = None      # M74 `settings.ai_draft_profiles`
 
     def require(self, key: str) -> Path: ...
     # key 为点路径（单个路径字段）：'reference.vocabulary_db'、'reference.knowledge_trees.cs408'、
     # 'supplementary.cs408_multisource.files.tree'、'products.cs408_lecture_workspace'。
+    # 本科卡源文件：'reference.card_sources.<科目>.<卡片格式>.path'。
 
     def require_all(self, key: str) -> tuple[Path, ...]: ...
     # 用于列表字段（'reference.exam_indexes.cs408'、
@@ -346,6 +451,53 @@ def load_workspace(path: str | Path | None = None) -> Workspace: ...
 - 所有错误抛 `ky.models.ContractError`（带字段路径），CLI 据此输出 `contract violation: …` 并 exit 2。
 - **所有**映射字段只读，包括嵌套的 `SupplementaryView.files`；列表字段用元组。
 - 路径对象为绝对路径，但不做 `resolve()`（不跟随链接）；越界检查只在 `require` 时做。
+
+### 6.5 模块目录查询（M0）
+
+`reference.module_catalog` 可登记模块清单 JSON。`ky workspace modules --module M36` 读取并
+返回匹配模块，记录应给出完整 Python 导入路径和公开函数名，供调用方直接拼接；例如
+`from ky.daily_learning_content import daily_input_data`。缺少该可选登记时，目录查询报契约错误。
+清单只收供调用方按公开函数直接拼接的模块，不是全部模块；全部模块与状态以 `docs/模块地图.md` 为准。
+该命令实现在 M36 的 `ky/daily_learning_content/module_catalog.py`。
+
+### 6.6 候选视图与登记写端口（`ky/workspace_registration.py`）
+
+- `candidate_workspace(workspace, *, replace_paths=None, append_exam_indexes=None) -> Workspace`：
+  在内存里派生候选视图，不写盘、不改变原 `Workspace` 的 `root`、`source`、`sha256`。
+  `replace_paths` 的值为 `Path`，键限于 `reference.paper_shapes.<科目>`（可新增）、
+  `reference.knowledge_trees.<科目>`（可新增或替换）、`reference.weight_batches`、
+  `reference.topic_weights`。`append_exam_indexes` 把各科的
+  `Path` 序列追加到该科已有列表末尾，或新建列表。科目必须已声明；非法键报
+  `ContractError`。路径存在性与包含关系由使用方调用 `require` / `require_all` 检查。
+- `prepare_registration(workspace, *, append_exam_indexes=None, add_paths=None, add_subjects=None, add_tree_grammar=None, add_views=None)`：
+  返回 `RegistrationChange`，只读 `workspace.source`。`append_exam_indexes` 按科追加以 `/`
+  分隔的工作区相对路径字符串；
+  重复路径报 `ContractError`。`add_paths` 只接受尚未登记的 `reference.paper_shapes.<科目>`、
+  `reference.weight_batches`、`reference.knowledge_trees.<科目>`（科目已声明且尚无树），以及
+  已有 `textbook_tree` 视图中尚无的 `supplementary.<视图>.files.mapping`，值同为相对路径字符串。
+  空流式 `knowledge_trees: {}` 可添加科目键；非空流式父映射仍需手工登记。
+  `add_subjects` 按 ID 新增档案（必需 `name`、`question_source`，可选 `tree_grammar`），仅支持块式
+  `subjects`，档案以流式映射插入。`add_tree_grammar` 为已声明且无语法的科目补语法；流式档案在
+  末值后插入 `, tree_grammar: <值>`。`add_views` 新增 `textbook_tree` 视图，视图名不可重复、科目
+  必须已声明；仅支持块式 `supplementary`，不存在时在文档末尾创建。一次调用中新声明的科目不能被
+  其他新增项引用。`changed_keys` 使用 `subjects.<ID>`、`subjects.<ID>.tree_grammar`、
+  `reference.knowledge_trees.<科目>`、`supplementary.<视图>` 和
+  `supplementary.<视图>.files.mapping` 标识新增或补充项。
+  `RegistrationChange` 是冻结的 dataclass，包含主注册表的 `path: Path`、
+  `old_bytes: bytes`、`new_bytes: bytes` 和 `changed_keys: tuple[str, ...]`。
+- 排版：根据 YAML 解析器的位置插入未加引号的路径，除插入的字节外不改动原文。
+  非空流式列表紧接末项加分隔逗号和换行，新项与首项同列；空流式列表直接填入。
+  块式列表在末项后按原缩进另起一行追加。新增键在块式父映射末项后按原缩进另起一行，
+  新列表写成流式。其他布局（如需在流式父映射内新增键）报 `ContractError`，提示手工登记。
+  插入后用 `workspace_from_bytes` 在原工作区根上（含本地叠加）分别解析新旧字节，
+  新结果必须等于旧结果加上本次请求的路径，否则报 `ContractError`。
+- `workspace_from_bytes(source, raw_bytes) -> Workspace`（`ky/workspace.py`）：把一份注册表字节
+  当作存放在 `source` 来校验和加载，路径相对 `source.parent`、本地叠加照常生效；
+  `load_workspace` 读文件后即调用它。
+- `apply_registration(change) -> str`：重读主注册表；等于 `new_bytes` 时返回 `"already"`，
+  等于 `old_bytes` 时原子替换并返回 `"written"`；否则报 `ContractError`，要求重新准备。
+- `py -3.12 -m ky subject add --id ID --name NAME --question-source {full_exam,partial_recall,textbook_only} [--tree-grammar G] [--workspace REG]`：
+  声明科目，语法缺省 `flat`。成功输出一行 JSON；契约错误退出 2，用法错误退出 3。
 
 ## 7. 契约测试（替换实现必须通过）
 

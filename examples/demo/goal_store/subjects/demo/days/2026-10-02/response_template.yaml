@@ -1,0 +1,29 @@
+schema_version: 1
+kind: goal_response
+response_id: resp-2026-10-02
+plan_id: demo:2026-10-02:g@demo-r1:l@demo-r1:stage-1
+subject_id: demo
+day: '2026-10-02'
+graph_id: demo-graph
+graph_revision: demo-r1
+attempts:
+- id: resp-2026-10-02-1
+  requirement_id: demo.req.binary-search-bounds
+  date: '2026-10-02'
+  evidence_source: learner_attempt
+  outcome: '<fill: correct|incorrect|stuck>'
+  hints_used: false
+  variant_id: demo-v2
+  variant_relation: transfer
+  in_target_context: true
+  target_id: demo.target.search-basics
+- id: resp-2026-10-02-2
+  requirement_id: demo.req.hash-collision-tradeoff
+  date: '2026-10-02'
+  evidence_source: learner_attempt
+  outcome: '<fill: correct|incorrect|stuck>'
+  hints_used: false
+  variant_id: demo-v1
+  variant_relation: same_pattern
+  in_target_context: true
+  target_id: demo.target.hash-basics

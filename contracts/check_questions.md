@@ -8,7 +8,8 @@
 
 ## 输入
 
-- `workspace`: M0 `Workspace`，通过 `require_all("reference.exam_indexes.<subject>")` 读取索引；要求 `reference.topic_weights` 也已登记且可读。
+- `workspace`: M0 `Workspace`，按题源决定是否通过 `require_all("reference.exam_indexes.<subject>")`
+  读取索引；`reference.topic_weights` 登记了就读，没登记时逐题权重为空。
 - `knowledge_point_id`: 知识点 ID。其第一段必须对应工作区科目档案中的科目 ID。
 - `exclude`: 可选的已做过题目 ID 集合，默认空集合。
 - `limit`: 可选的非负整数数量上限；`None` 表示不限制。
@@ -33,6 +34,17 @@ M33 装配可通过 `load_check_question_sources(workspace, subjects)` 一次读
 
 有候选时 `fallback` 为 `null`。没有任何题目映射到目标知识点时，候选为空且 `fallback` 为 `ai_generated_allowed`。若关联真题均被 `exclude` 排除，候选为空且 `fallback` 为 `null`，因为数据中仍有可用真题来源。
 
+## 按题源
+
+| `question_source` | 索引读取 |
+|---|---|
+| `full_exam`（缺省） | 读取登记的完整真题索引；没登记则报契约错误 |
+| `partial_recall` | 读取同格式的回忆题索引；没登记则无候选 |
+| `textbook_only` | 即使登记了也不读索引，无候选 |
+
+回忆题候选仍是 `source: past_question`，作答仍记 `check: past_question`；
+要区分完整真题和回忆题，读取科目档案的 `question_source`。
+
 ## 选择与错误规则
 
 1. 只选择 `knowledge_point_weights` 含目标 ID 的题目，或索引的 `knowledge_point_id` 等于目标 ID 的题目。
@@ -43,7 +55,9 @@ M33 装配可通过 `load_check_question_sources(workspace, subjects)` 一次读
 6. 每个登记索引条目的 `subject_id` 必须等于该索引登记的科目，`locator` 必须是映射。
    同一科目登记索引内的 `question_id` 必须唯一；重复项报错并指向第二次出现的字段，
    不去重、不择一。
-7. 未知科目、缺失登记索引、损坏的 JSON 或无效的必要索引字段均抛出 `ky.models.ContractError`。索引缺失不降级为空结果。
+7. 未知科目、读取时发现损坏的 JSON 或无效的必要索引字段均抛出 `ky.models.ContractError`。
+   `full_exam` 缺登记索引仍报契约错误，不降级为空；`partial_recall` 缺登记索引和
+   `textbook_only` 一律返回空候选并允许 AI 巩固题。
 
 ## 可替换性
 

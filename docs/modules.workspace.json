@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "modules": [
+    {
+      "id": "M43", "version": 1,
+      "purpose": "具体发生日的单节/整段调课、跨周移动、冲突拒绝与撤销",
+      "contract": "contracts/timetable_changes.md", "implementation": "ky/timetable_changes",
+      "interfaces": ["ky.timetable_changes.load_course_changes",
+                     "ky.timetable_changes.move_course", "ky.timetable_changes.undo_course_move",
+                     "ky.timetable_changes.reset_course_changes"],
+      "dependencies": ["M0", "M4"],
+      "origin": "用户2026-10-16：最小移动一节课，冲突阻止，假期自动顺延取消"
+    },
+    {
+      "id": "M41", "version": 1,
+      "purpose": "本地逐词动作、已学批次与跳过词3倍权重抽取",
+      "contract": "contracts/vocabulary_review.md", "implementation": "ky/vocabulary_review",
+      "interfaces": ["ky.vocabulary_review.confirm_batch", "ky.vocabulary_review.record_word_event",
+                     "ky.vocabulary_review.review_candidates", "ky.vocabulary_review.select_review_cards"],
+      "dependencies": ["M0", "M39"], "origin": "用户2026-10-14授权英语词卡复习方案"
+    },
+    {
+      "id": "M40", "version": 1,
+      "purpose": "将规划依据与实际学习记录区分展示，保留全部原文和规划引用",
+      "contract": "contracts/learning_record_scope.md",
+      "implementation": "ky/learning_record_scope",
+      "interfaces": [
+        "ky.learning_record_scope.classify_note(workspace, note_id, scope)",
+        "ky.learning_record_scope.load_note_scopes(workspace)",
+        "ky.learning_record_scope.visible_learning_notes(workspace, notes)"
+      ],
+      "dependencies": ["M0", "M34"],
+      "origin": "用户 2026-10-12 指出规划对话不应出现在实际学习记录中"
+    },
+    {
+      "id": "M39", "version": 1,
+      "purpose": "词卡浏览、乱序揭义和跳过重练；可选逐词动作接入本地记录",
+      "contract": "contracts/vocabulary_practice.md",
+      "implementation": "ky/vocabulary_practice",
+      "interfaces": [
+        "ky.vocabulary_practice.validate_vocabulary_cards(cards)",
+        "ky.vocabulary_practice.render_vocabulary_practice(cards, *, event_context=None)"
+      ],
+      "dependencies": [],
+      "origin": "用户 2026-10-12 要求先浏览词卡，再乱序揭义并允许跳过"
+    },
+    {
+      "id": "SW-LC01", "version": 1,
+      "purpose": "可复制的学习来源装配、教学章节契约与模块发现",
+      "contract": "contracts/learning-content-port.md",
+      "implementation": "ky/daily_learning_content/core",
+      "interfaces": [
+        "ky.daily_learning_content.core.collect_sources(root, selectors, *, select_paths, structured_fields, select_structured, reason_for)",
+        "ky.daily_learning_content.core.heading_violations(template, content, required)",
+        "ky.daily_learning_content.core.read_module_catalog(root, path, module_id=None)"
+      ],
+      "dependencies": [], "origin": "Study Workspace SW-LC01，2026-10-12 独立副本"
+    },
+    {
+      "id": "M36", "version": 1,
+      "purpose": "每日正式内容与待确认的一日试学预览",
+      "contract": "contracts/daily_learning_content.md",
+      "implementation": "ky/daily_learning_content",
+      "interfaces": [
+        "ky.daily_learning_content.build_daily_input(workspace, day)",
+        "ky.daily_learning_content.daily_input_data(workspace, day)",
+        "ky.daily_learning_content.submit_daily_content(workspace, proposal)",
+        "ky.daily_learning_content.load_daily_content(workspace, day)",
+        "ky.daily_learning_content.load_learning_view(workspace, day)",
+        "ky.daily_learning_content.latest_content_date(workspace, not_after)",
+        "ky.daily_learning_content.load_content_history(workspace, before)",
+        "ky.daily_learning_content.build_daily_revision_input(workspace, day)",
+        "ky.daily_learning_content.submit_daily_revision(workspace, proposal, *, confirmed)",
+        "ky.daily_learning_content.build_daily_preview_input(workspace, day)",
+        "ky.daily_learning_content.save_daily_preview(workspace, proposal)",
+        "ky.daily_learning_content.load_daily_preview(workspace, day)",
+        "ky.daily_learning_content.teaching_source_snapshot(workspace, subjects)",
+        "ky.daily_learning_content.validate_teaching_citations(entries, sources, source_texts)",
+        "ky.daily_learning_content.module_catalog.workspace_modules"
+      ],
+      "dependencies": ["SW-LC01", "M0", "M2", "M4", "M33", "M34", "M35", "M37", "M39", "M42", "M44"],
+      "origin": "用户 2026-10-12 确认的每日具体学习内容接入"
+    },
+    {
+      "id": "M0", "version": 1, "purpose": "工作区数据与模块登记",
+      "contract": "contracts/workspace.md", "implementation": "ky/workspace.py",
+      "interfaces": ["ky.workspace.Workspace", "ky.workspace.load_workspace", "ky.workspace.Workspace.require", "ky.workspace.Workspace.write_target"],
+      "dependencies": [], "origin": "考研项目既有端口，新增模块目录查询"
+    },
+    {
+      "id": "M2", "version": 1, "purpose": "资料台账与使用权限",
+      "contract": "contracts/ledger.md", "implementation": "ky/ledger",
+      "interfaces": ["ky.ledger.load_ledger", "ky.ledger.Material.may_be_structured"],
+      "dependencies": ["M0"], "origin": "考研项目既有端口"
+    },
+    {
+      "id": "M4", "version": 1, "purpose": "知识树与层级",
+      "contract": "contracts/knowledge_tree.md", "implementation": "ky/knowledge",
+      "interfaces": ["ky.knowledge.load_knowledge_points", "ky.knowledge.tree_parent", "ky.knowledge.learnable_tree"],
+      "dependencies": ["M0"], "origin": "考研项目既有端口"
+    },
+    {
+      "id": "M33", "version": 1, "purpose": "今日预算、复习与记录",
+      "contract": "contracts/today.md", "implementation": "ky/today",
+      "interfaces": ["ky.today.load_today", "ky.today.load_queue_view", "ky.today.record_day"],
+      "dependencies": ["M0", "M34", "M35", "M44"], "origin": "考研项目既有端口"
+    },
+    {
+      "id": "M34", "version": 1, "purpose": "自然语言学习记录与困难",
+      "contract": "contracts/learning_notes.md", "implementation": "ky/learning_notes",
+      "interfaces": ["ky.learning_notes.append_note", "ky.learning_notes.learning_context", "ky.learning_notes.load_notes"],
+      "dependencies": ["M0", "M4"], "origin": "考研项目既有端口"
+    },
+    {
+      "id": "M35", "version": 1, "purpose": "诊断与已确认阶段学习内容",
+      "contract": "contracts/diagnostics.md", "implementation": "ky/diagnostics",
+      "interfaces": ["ky.diagnostics.diagnostic_context", "ky.diagnostics.active_stage_plan", "ky.diagnostics.submit_stage_plan"],
+      "dependencies": ["M0", "M4", "M34"], "origin": "考研项目既有端口"
+    },
+    {
+      "id": "M37", "version": 1, "purpose": "以 M34 真实自述建立短期入门阶段，不生成诊断证据",
+      "contract": "contracts/initial_stage.md", "implementation": "ky/initial_stage",
+      "interfaces": ["ky.initial_stage.build_initial_stage_input(workspace, note_id, *, start, end_exclusive)",
+                     "ky.initial_stage.submit_initial_stage(workspace, staged_path, *, confirmed)",
+                     "ky.initial_stage.load_initial_stage(workspace, *, as_of)",
+                     "ky.initial_stage.active_learning_stage(workspace, *, as_of, diagnostic_snapshot=...)"] ,
+      "dependencies": ["M0", "M2", "M4", "M33", "M34", "M35", "M36"],
+      "origin": "用户 2026-10-12 确认自述课程起点可免强制初始诊断"
+    },
+    {
+      "id": "M44", "version": 1,
+      "purpose": "按真实学习与复习证据合并同科多日内容和动态参考时间",
+      "contract": "contracts/review_sessions.md", "implementation": "ky/review_sessions",
+      "interfaces": [
+        "ky.review_sessions.load_session_policy(workspace)",
+        "ky.review_sessions.save_session_policy(workspace, policy)",
+        "ky.review_sessions.default_session_policy()",
+        "ky.review_sessions.prepare_review_session(workspace, items, day, budget, config)",
+        "ky.review_sessions.project_review_session(session, selected)",
+        "ky.review_sessions.expand_session_items(session, units, originals)",
+        "ky.review_sessions.review_time_weight(days, policy)"
+      ],
+      "dependencies": ["M0", "M8", "M9", "M34", "M40", "M41"],
+      "origin": "用户2026-10-18要求综合近期巩固、久未复习、遗忘优先；词汇不超过50"
+    },
+    {
+      "id": "M42", "version": 1, "purpose": "阶段分日章节大纲、逐日调整和正式课程入口",
+      "contract": "contracts/stage_outline.md", "implementation": "ky/stage_outline",
+      "interfaces": [
+        "ky.stage_outline.save_stage_outline(workspace, outline, *, confirmed)",
+        "ky.stage_outline.revise_outline_day(workspace, outline_id, day, subjects, *, reason)",
+        "ky.stage_outline.load_stage_outlines(workspace)",
+        "ky.stage_outline.daily_outline_context(workspace, day, stage_key)"
+      ],
+      "dependencies": ["M0", "M35", "M37"],
+      "origin": "用户2026-10-16批准先做阶段日期大纲，再按反馈生成与调整当天课程"
+    }
+  ]
+}

@@ -26,6 +26,14 @@
 | 词汇数据库 | 显式 `vocab_db` 优先；否则用 `workspace.vocabulary_db`。 |
 | `today`、`target_exam_date` | 调用方给出的日期；`target_exam_date` 缺省时 `days_to_exam` 为 `null`。 |
 
+### M14 CLI 日期默认值
+
+`ky snapshot --target-exam-date` 显式值优先。省略时 CLI 只读工作区当前登记路线的
+`target_exam_date`；路线未登记、存储尚未创建或路线库为空时传入 `null`，因此
+`days_to_exam` 为 `null`。登记路线存在但存储路径或内容无效时以契约错误退出 2。显式
+日期不读取路线。`build_snapshot` 仍只消费调用方给定日期，不自行发现路线；差值可为负数，
+且路线日期表示规划目标，不代表官方考试日期。
+
 若 `workspace`、`tree_paths`、`vocab_db` 均未提供，`build_snapshot` 抛 `ContractError`。它不自行发现工作区；CLI 才调用 `load_workspace`，按工作区端口的显式参数、`KY_WORKSPACE`、向上查找优先级完成发现。CLI 的 `--vocab-db` 覆盖工作区词库路径。
 
 ## 缺失策略

@@ -11,17 +11,23 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from ky.knowledge import KnowledgePointError, learnable_tree, load_knowledge_points
 from ky.models import ContractError, load_yaml_text
-from ky.planner.port import canonical_json_bytes
+from ky.file_io.canonical_json import canonical_json_bytes
 from ky.review.check_questions import candidate_check_questions
-from ky.storage.atomic import replace_bytes
+from ky.file_io.atomic import replace_bytes
 from ky.workspace import Workspace, load_workspace
+
+# basic = L1 (old questions stay valid); the three levels are what M50 picks by review round.
+DIFFICULTIES = ("basic", "intermediate", "advanced")
+# Capacity per knowledge point (M50-A1, question_bank.md §3): both limits must hold at once.
+_MAX_ACTIVE_PER_POINT = 9
+_MAX_ACTIVE_PER_LEVEL = 3
 
 _FIELDS = frozenset({
     "schema_version", "id", "knowledge_point_id", "difficulty", "basis", "based_on",
@@ -57,8 +63,9 @@ def validate_question(raw: object, *, source: str = "<question>") -> dict[str, A
     if match is None or match.group("point") != point_id:
         raise ContractError("id must be qb-<knowledge point>-<two digit sequence>",
                             f"{source}.id")
-    if raw["difficulty"] != "basic":
-        raise ContractError("difficulty must be basic", f"{source}.difficulty")
+    if not isinstance(raw["difficulty"], str) or raw["difficulty"] not in DIFFICULTIES:
+        raise ContractError("difficulty must be basic, intermediate or advanced",
+                            f"{source}.difficulty")
     if not isinstance(raw["basis"], str) or raw["basis"] not in {
         "past_questions", "syllabus",
     }:
@@ -243,23 +250,34 @@ def _preflight_question(bank: Path, question: Mapping[str, Any]) -> Path:
     """Check sequence and capacity from one parsed M31 bank snapshot (sol 282 M5/M6)."""
     questions = load_question_bank(bank)
     point_id = question["knowledge_point_id"]
-    prior_sequences = [
+    active = [
+        item for item in questions
+        if item["knowledge_point_id"] == point_id and not item.get("retired", False)
+    ]
+    if len(active) >= _MAX_ACTIVE_PER_POINT:
+        raise ContractError(
+            "knowledge point already has nine questions", (bank / point_id).as_posix(),
+        )
+    same_level = sum(1 for item in active if item["difficulty"] == question["difficulty"])
+    if same_level >= _MAX_ACTIVE_PER_LEVEL:
+        raise ContractError(
+            "knowledge point already has three questions at this difficulty",
+            (bank / point_id).as_posix(),
+        )
+    expected = f"qb-{point_id}-{_next_sequence(questions, point_id):02d}"
+    if question["id"] != expected:
+        raise ContractError(f"expected next question id {expected}", "id")
+    return bank / point_id / f"{expected}.yaml"
+
+
+def _next_sequence(questions: Iterable[Mapping[str, Any]], point_id: str) -> int:
+    """Highest sequence of the point's questions plus one; retired questions still count."""
+    prior = [
         int(_ID.fullmatch(item["id"]).group("seq"))
         for item in questions
         if item["knowledge_point_id"] == point_id
     ]
-    active_count = sum(
-        1 for item in questions
-        if item["knowledge_point_id"] == point_id and not item.get("retired", False)
-    )
-    if active_count >= 9:
-        raise ContractError(
-            "knowledge point already has nine questions", (bank / point_id).as_posix(),
-        )
-    expected = f"qb-{point_id}-{max(prior_sequences, default=0) + 1:02d}"
-    if question["id"] != expected:
-        raise ContractError(f"expected next question id {expected}", "id")
-    return bank / point_id / f"{expected}.yaml"
+    return max(prior, default=0) + 1
 
 
 def _yaml_bytes(value: Mapping[str, Any]) -> bytes:
@@ -344,8 +362,13 @@ def _ensure_child(path: Path, parent: Path, label: str) -> None:
 def select_adapted_question(
     questions: Iterable[Mapping[str, Any]], point_id: str,
     ancestors: Iterable[str], uses: Mapping[str, date],
+    *, difficulty: str | None = None, exclude_ids: Collection[str] = (),
 ) -> Mapping[str, Any] | None:
-    """Choose the nearest-node unused question, then the least recently used."""
+    """Choose the nearest-node unused question, then the least recently used.
+
+    With ``difficulty`` (M50-A1, §5 by-round picking) only that level in the nearest group
+    is considered, ``exclude_ids`` are skipped, and there is no least-recently-used fallback.
+    """
     if not isinstance(point_id, str) or not point_id:
         raise ContractError("point_id must be a non-empty string", "point_id")
     if isinstance(ancestors, str):
@@ -359,6 +382,14 @@ def select_adapted_question(
         for question_id, used_on in uses.items()
     ):
         raise ContractError("uses must map question IDs to dates", "uses")
+    if difficulty is not None and (
+        not isinstance(difficulty, str) or difficulty not in DIFFICULTIES
+    ):
+        raise ContractError("difficulty must be basic, intermediate or advanced", "difficulty")
+    if isinstance(exclude_ids, str) or not isinstance(exclude_ids, Collection) or any(
+        not isinstance(question_id, str) for question_id in exclude_ids
+    ):
+        raise ContractError("exclude_ids must be a collection of question IDs", "exclude_ids")
     ancestors = tuple(ancestors)
     if any(not isinstance(ancestor, str) or not ancestor for ancestor in ancestors):
         raise ContractError("ancestors must be non-empty IDs", "ancestors")
@@ -383,6 +414,12 @@ def select_adapted_question(
         )
         if not group:
             return None
+        if difficulty is not None:
+            return next(
+                (item for item in group
+                 if item.get("difficulty") == difficulty and item["id"] not in exclude_ids),
+                None,
+            )
         unused = [item for item in group if item["id"] not in uses]
         if unused:
             return unused[0]
@@ -409,13 +446,38 @@ def adapted_question_group_all_retired(
     return False
 
 
+def _checked_levels(levels: object) -> tuple[str, ...]:
+    """Validate ``levels`` and return it in ``DIFFICULTIES`` order (M50-A2)."""
+    if not isinstance(levels, tuple) or not levels:
+        raise ContractError("levels must be a non-empty tuple of difficulties", "levels")
+    if any(not isinstance(level, str) or level not in DIFFICULTIES for level in levels):
+        raise ContractError("levels must be basic, intermediate or advanced", "levels")
+    if len(set(levels)) != len(levels):
+        raise ContractError("levels must not repeat", "levels")
+    return tuple(level for level in DIFFICULTIES if level in levels)
+
+
+def _check_taught_lessons(taught_lessons: object) -> None:
+    if taught_lessons is not None and not isinstance(taught_lessons, list):
+        raise ContractError("taught_lessons must be a list", "taught_lessons")
+
+
 def adapted_question_input_data(
-    workspace: Workspace, knowledge_point_id: str,
+    workspace: Workspace, knowledge_point_id: str, levels: tuple[str, ...] | None = None,
+    taught_lessons: list[dict] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Build the deterministic M31 AI input package without writing it."""
+    """Build the deterministic M31 AI input package without writing it.
+
+    ``levels`` (M50-A2) asks for one question per listed difficulty in a single package: the
+    package then also carries ``levels`` (in ``DIFFICULTIES`` order) and ``next_sequence``.
+    ``taught_lessons`` records the earlier classes that define the drafting scope.
+    Each optional field leaves the package and its hash unchanged when omitted.
+    """
     if not isinstance(workspace, Workspace):
         raise ContractError("expected Workspace", "workspace")
     point = _text(knowledge_point_id, "knowledge_point_id")
+    ordered = None if levels is None else _checked_levels(levels)
+    _check_taught_lessons(taught_lessons)
     subject = point.split(".", 1)[0]
     try:
         tree = load_knowledge_points(workspace.require(f"reference.knowledge_trees.{subject}"))
@@ -451,7 +513,37 @@ def adapted_question_input_data(
         "basis": basis,
         "candidates": past["candidates"],
     }
+    if ordered is not None:
+        package["levels"] = list(ordered)
+        package["next_sequence"] = _levels_next_sequence(workspace, point, ordered)
+    if taught_lessons is not None:
+        scope = {point, *descendants}
+        package["taught_lessons"] = [
+            {"date": lesson["date"], "title": lesson["title"], "goals": lesson["goals"]}
+            for lesson in taught_lessons
+            if scope.intersection(lesson["knowledge_point_ids"])
+        ]
+    if workspace.learning_notes is not None:
+        from datetime import date
+        from ky.learning_notes import learning_context
+
+        # M31 has no day scope: use all stored notes as the explicit input snapshot.
+        package["learning_context"] = learning_context(
+            workspace, as_of=date.max, knowledge_point_id=point,
+        )
     return package, hashlib.sha256(canonical_json_bytes(package)).hexdigest()
+
+
+def _levels_next_sequence(workspace: Workspace, point: str, levels: tuple[str, ...]) -> int:
+    """First id sequence for a multi-level package; every level needs a free two-digit one."""
+    try:
+        bank_root = workspace.write_target("state.question_bank")
+    except ContractError as exc:
+        raise ContractError(str(exc), "state.question_bank") from exc
+    first = _next_sequence(load_question_bank(bank_root), point)
+    if first + len(levels) - 1 > 99:
+        raise ContractError("no free question sequence numbers left", "knowledge_point_id")
+    return first
 
 
 def _point_descendants(point_id: str, children: Mapping[str, tuple[str, ...]]) -> tuple[str, ...]:
@@ -465,11 +557,20 @@ def _point_descendants(point_id: str, children: Mapping[str, tuple[str, ...]]) -
 
 
 def create_adapted_question_input(
-    knowledge_point_id: str, *, workspace_path: str | Path | None = None,
+    knowledge_point_id: str, *, levels: tuple[str, ...] | None = None,
+    workspace_path: str | Path | None = None,
+    taught_lessons: list[dict] | None = None,
+    workspace: Workspace | None = None,
 ) -> tuple[Path, str]:
-    """Write the M31 input package to the registered staging inputs folder."""
-    workspace = load_workspace(workspace_path)
-    package, digest = adapted_question_input_data(workspace, knowledge_point_id)
+    """Write the M31 package, reusing the caller's registry snapshot when provided."""
+    if levels is not None:
+        _checked_levels(levels)
+    _check_taught_lessons(taught_lessons)
+    if workspace is None:
+        workspace = load_workspace(workspace_path)
+    package, digest = adapted_question_input_data(
+        workspace, knowledge_point_id, levels, taught_lessons=taught_lessons,
+    )
     staging = workspace.write_target("staging")
     target = staging / "inputs" / f"adapted--{knowledge_point_id}--{digest[:12]}.json"
     _ensure_child(staging / "inputs", staging, "inputs directory")
@@ -483,7 +584,7 @@ def submit_staged_question(
     path: str | Path, *, dry_run: bool = False,
     workspace_path: str | Path | None = None,
 ) -> tuple[Path | None, dict[str, Any]]:
-    """Validate freshness, provenance and learnable target before appending."""
+    """Validate a staged question, accepting an identical active question as a replay."""
     if not isinstance(dry_run, bool):
         raise ContractError("dry_run must be a boolean", "dry_run")
     workspace = load_workspace(workspace_path)
@@ -523,21 +624,72 @@ def submit_staged_question(
     actual = hashlib.sha256(canonical_json_bytes(package)).hexdigest()
     if actual != digest:
         raise ContractError("input package hash does not match", "input_hash")
-    current_package, current_hash = adapted_question_input_data(
-        workspace, question["knowledge_point_id"]
-    )
-    if current_hash != digest or current_package != package:
-        raise ContractError("输入已变化，请基于新输入包重新提案", "input_hash")
+    existing = _replayed_question(bank_root, question)
+    if existing is None:
+        _check_fresh(workspace, question, package)
+    else:
+        _submission_levels(question, package)
     expected_basis = package["basis"]
     if question["basis"] != expected_basis:
         raise ContractError("basis does not match the input package", "basis")
     candidates = {item["question_id"] for item in package["candidates"]}
     if any(item not in candidates for item in question["based_on"]):
         raise ContractError("based_on must come from the input candidates", "based_on")
+    if existing is not None:
+        return (None if dry_run else existing), question
     if dry_run:
         _preflight_question(bank_root, question)
         return None, question
     return append_question(bank_root, question), question
+
+
+def _replayed_question(bank: Path, question: Mapping[str, Any]) -> Path | None:
+    folder = bank / question["knowledge_point_id"]
+    path = folder / f"{question['id']}.yaml"
+    if not path.is_file():
+        return None
+    _ensure_child(folder, bank, "knowledge point directory")
+    _ensure_child(path, folder, "question target")
+    # Retirement is stored separately; only the bank view can confirm the question is active.
+    if question in load_question_bank(bank):
+        return path
+    return None
+
+
+def _check_fresh(
+    workspace: Workspace, question: Mapping[str, Any], package: Mapping[str, Any],
+) -> None:
+    """Check current source data, not the scope in which the question was drafted.
+
+    A later lesson does not invalidate a question written for the earlier teaching scope.
+    A package with ``levels`` (M50-A2) serves several submissions, and each one moves the bank's
+    next sequence. So ``next_sequence`` is left out of the comparison: it only numbers the
+    ids, and ``_preflight_question`` still demands the strict next id at submission.
+    """
+    ordered = _submission_levels(question, package)
+    ignored = {"taught_lessons"}
+    if ordered is not None:
+        ignored.add("next_sequence")
+    current_package, _ = adapted_question_input_data(
+        workspace, question["knowledge_point_id"], ordered
+    )
+    current = {key: value for key, value in current_package.items() if key not in ignored}
+    staged = {key: value for key, value in package.items() if key not in ignored}
+    if current != staged:
+        raise ContractError("输入已变化，请基于新输入包重新提案", "input_hash")
+
+
+def _submission_levels(
+    question: Mapping[str, Any], package: Mapping[str, Any],
+) -> tuple[str, ...] | None:
+    """Validate the package's difficulty constraint even when freshness is not required."""
+    levels = package.get("levels")
+    if levels is None:
+        return None
+    ordered = _checked_levels(tuple(levels) if isinstance(levels, list) else levels)
+    if question["difficulty"] not in ordered:
+        raise ContractError("difficulty is not one of the input package levels", "difficulty")
+    return ordered
 
 
 def _matching_input(staging: Path, point_id: str, digest: str) -> Path:

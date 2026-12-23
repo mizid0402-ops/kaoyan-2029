@@ -22,8 +22,12 @@ import yaml
 from ky.freeze import FreezeEvent, FreezePolicy, assess_freeze, latch_active
 from ky.models import ContractError, load_config, load_review_items
 from ky.planner import port
+from ky.file_io.canonical_json import canonical_json_bytes
+from ky.schedule.budget import DayBudget
 from ky.storage.review_shards import ReviewShardStore
-from ky.storage.day_plan_store import DayPlanStore, StorageError
+from ky.file_io.records import StorageError
+from ky.freeze.event_store import FreezeEventStore
+from ky.plan_store.day import DayPlanStore
 from ky.workspace import WORKSPACE_FILENAME, load_workspace
 from tests._fixtures import LegacyConfigView, git_source
 
@@ -156,13 +160,16 @@ class FreezePortContractTests(unittest.TestCase):
 
     def test_unfrozen_preflight_and_input_are_byte_identical_to_fixed_baseline(self) -> None:
         self._write_queue(self.base_items)
+        from tests._baseline_harness import legacy_storage_imports
+
         old_main_source = self._git_source("ky/__main__.py")
         self.assertIn("--freeze-backlog-days", old_main_source)
         self.assertIn("def _reject_submission_while_frozen", old_main_source)
         self.assertNotIn("latch_active", old_main_source)
         old_main = types.ModuleType("freeze_baseline_main")
         old_main.__package__ = "ky"
-        exec(compile(old_main_source, "freeze_baseline_main.py", "exec"), old_main.__dict__)
+        with legacy_storage_imports(ROOT, "route_store"):
+            exec(compile(old_main_source, "freeze_baseline_main.py", "exec"), old_main.__dict__)
 
         args = self._preflight_args("--json")
         with contextlib.redirect_stdout(io.StringIO()) as current_json, \
@@ -199,7 +206,8 @@ class FreezePortContractTests(unittest.TestCase):
         self.assertIn("assess_freeze", old_port_source)
         self.assertNotIn("latch_active", old_port_source)
         old_port = types.ModuleType("freeze_baseline_port")
-        exec(compile(old_port_source, "freeze_baseline_port.py", "exec"), old_port.__dict__)
+        with legacy_storage_imports(ROOT, "route_store"):
+            exec(compile(old_port_source, "freeze_baseline_port.py", "exec"), old_port.__dict__)
         old_data = old_port._build_input_data(
             DAY, LegacyConfigView(self.config).as_dataclass(), self.workspace
         )
@@ -207,8 +215,8 @@ class FreezePortContractTests(unittest.TestCase):
             DAY, config_path=self.config_path, workspace=self.workspace,
         )
         self.assertEqual(
-            port.canonical_json_bytes(new_data),
-            port.canonical_json_bytes(_rename_legacy_key(old_data)),
+            canonical_json_bytes(new_data),
+            canonical_json_bytes(_rename_legacy_key(old_data)),
         )
 
     def test_frozen_preflight_and_planner_input_share_freeze_payload(self) -> None:
@@ -239,7 +247,7 @@ class FreezePortContractTests(unittest.TestCase):
         preflight_clip = dict(payload)
         preflight_clip.pop("config")
         self.assertEqual(package["review_clip"], preflight_clip)
-        self.assertEqual(DayPlanStore(self.workspace.plans).freeze_events(), ())
+        self.assertEqual(FreezeEventStore(self.workspace.plans).freeze_events(), ())
 
     def test_frozen_text_marks_review_limits_inactive_and_hides_timeline_phase(self) -> None:
         items = self._overdue_items()
@@ -251,10 +259,11 @@ class FreezePortContractTests(unittest.TestCase):
         )
         phase = types.SimpleNamespace(index=1, label="阶段")
         route = types.SimpleNamespace(phases=(phase,))
-        budget = types.SimpleNamespace(
-            total_source="timeline", total_minutes=60,
+        # M44 rejects fake budgets, so this must be a real DayBudget.
+        budget = DayBudget(
+            total_minutes=60, total_source="base",
             subject_review_quotas={self.config.active_subjects()[0].subject_id: 60},
-            phase_index=1,
+            phase_index=1, route_revision=1, base_minutes=60, base_source="route",
         )
         arguments = ["preflight", *self._preflight_args()[1:]]
         with patch("ky.__main__.RoutePlanStore", return_value=types.SimpleNamespace(
@@ -360,7 +369,7 @@ class FreezePortContractTests(unittest.TestCase):
             FreezePolicy().backlog_days * self.config.review_hard_cap_minutes(),
         )
 
-        plans_store = DayPlanStore(self.workspace.plans)
+        plans_store = FreezeEventStore(self.workspace.plans)
         events = plans_store.freeze_events()
         self.assertEqual([(event.sequence, event.kind, event.day) for event in events],
                          [(1, "freeze", DAY)])
@@ -422,7 +431,7 @@ class FreezePortContractTests(unittest.TestCase):
         self.assertEqual(seen_days, [DAY, open_day, open_day])
 
     def test_ordered_events_are_write_once_and_path_checked(self) -> None:
-        store = DayPlanStore(self.root / "records")
+        store = FreezeEventStore(self.root / "records")
         records_root = store.root / "freeze"
         store.write_freeze_record(DAY, {"threshold_minutes": 216, "latched": True})
         store.write_resume_record(DAY, {"replanned": True})
@@ -474,7 +483,7 @@ class FreezePortContractTests(unittest.TestCase):
         )))
 
     def test_link_race_does_not_overwrite_the_other_writer(self) -> None:
-        store = DayPlanStore(self.root / "race")
+        store = FreezeEventStore(self.root / "race")
         target = store.root / "freeze" / f"000001-freeze--{DAY}.yaml"
         sentinel = b"first-writer-sentinel"
         original_link = os.link
@@ -483,7 +492,7 @@ class FreezePortContractTests(unittest.TestCase):
             Path(destination).write_bytes(sentinel)
             return original_link(source, destination, *args, **kwargs)
 
-        with patch("ky.storage.day_plan_store.os.link", side_effect=competing_link):
+        with patch("ky.file_io.atomic.os.link", side_effect=competing_link):
             with self.assertRaisesRegex(StorageError, "序号已被占用，请重试"):
                 store.write_freeze_record(DAY, {"latched": True})
         self.assertEqual(target.read_bytes(), sentinel)
@@ -491,7 +500,7 @@ class FreezePortContractTests(unittest.TestCase):
     def test_same_day_resume_then_refreeze_is_an_ordered_second_cycle(self) -> None:
         items = self._overdue_items(minutes=8)
         self._write_queue(items)
-        plans = DayPlanStore(self.workspace.plans)
+        plans = FreezeEventStore(self.workspace.plans)
         plans.write_freeze_record(DAY, {"latched": True})
         plans.write_resume_record(DAY, {"replanned": True})
         done_path = self.root / "same-day-done.yaml"

@@ -1,0 +1,55 @@
+{
+  "plan_id": "demo:2026-10-01:g@demo-r1:l@demo-r1:stage-1",
+  "subject_id": "demo",
+  "as_of": "2026-10-01",
+  "current_stage_id": "stage-1",
+  "available_minutes": 90,
+  "total_allocated_minutes": 45,
+  "unused_minutes": 45,
+  "deadline_pacing": {
+    "deadline": "2026-10-15",
+    "mode": "soft",
+    "remaining_total_days": 15,
+    "remaining_plan_days": 12,
+    "buffer_days": 3,
+    "remaining_requirement_count": 6,
+    "remaining_requirement_minutes": 240,
+    "recommended_daily_minutes": 90,
+    "min_daily_minutes": 45,
+    "budget_source": "deadline_auto",
+    "pace_status": "on_track",
+    "gap_minutes": 0
+  },
+  "channels": [
+    {
+      "channel": "mainline",
+      "allocated_minutes": 45,
+      "selected_ids": [
+        "demo.req.binary-search-bounds"
+      ],
+      "deferred_ids": []
+    }
+  ],
+  "training_items": [
+    {
+      "channel": "mainline",
+      "requirement_id": "demo.req.binary-search-bounds",
+      "knowledge_point_id": "demo.search.binary_bounds",
+      "kind": "new",
+      "estimated_minutes": 45,
+      "reason": "合成演示项：展示单日主线学习与四块讲义结构",
+      "practice_spec": {
+        "mode": "focused_drill",
+        "focus_action": "写出左闭右开区间的二分查找循环不变式与终止条件",
+        "focus_condition": "在有序数组含重复元素时稳定定位首个满足条件的位置",
+        "focus_pass_anchor": "能独立写出无死循环版本并解释 mid 向上/向下取整的边界理由",
+        "focus_state": "untested",
+        "target_id": "demo.target.search-basics",
+        "probes": []
+      }
+    }
+  ],
+  "review_selected": [],
+  "card_selected": [],
+  "excluded_unchecked_targets": []
+}

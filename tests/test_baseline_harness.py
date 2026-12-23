@@ -13,6 +13,7 @@ from tests._baseline_harness import (
     ProcessResult,
     compare_results,
     fixed_source,
+    legacy_storage_imports,
     load_isolated,
 )
 
@@ -69,8 +70,9 @@ class BaselineHarnessTest(unittest.TestCase):
             module = types.ModuleType("_snapshot_baseline_probe")
             module.__file__ = str(test_path)
             module.__package__ = "tests.contract"
-            with patch(
-                "ky.schedule.state_snapshot.build_snapshot", build_snapshot
+            with (
+                patch("ky.schedule.state_snapshot.build_snapshot", build_snapshot),
+                legacy_storage_imports(ROOT),
             ):
                 exec(compile(test_source, str(test_path), "exec"), module.__dict__)
                 case = module.StateSnapshotCountsBaselineTests(

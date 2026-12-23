@@ -1,0 +1,52 @@
+/* M39 card presentation; contracts/vocabulary_practice.md. */
+.vocab-practice { --vocab-ink: var(--ink);
+  --vocab-sub: var(--sub); --vocab-line: var(--line);
+  --vocab-paper: var(--panel); --vocab-wash: var(--paper);
+  --vocab-accent: var(--accent);
+  margin-top: 24px; padding: 26px; border: 1px solid var(--vocab-line);
+  border-radius: 16px; background: var(--vocab-wash); color: var(--vocab-ink); }
+.vocab-practice .vocab-heading { display: flex; justify-content: space-between;
+  align-items: center; gap: 14px; margin-bottom: 26px; }
+.vocab-practice .vocab-eyebrow { color: var(--vocab-sub); font-size: 11px;
+  letter-spacing: .12em; margin: 0; }
+.vocab-practice .vocab-status { margin: 0; padding: 6px 12px; border-radius: 999px;
+  border: 1px solid var(--vocab-line); color: var(--vocab-sub); font-size: 12px; }
+.vocab-practice .vocab-face { position: relative; min-height: 264px; margin: 0 0 22px;
+  padding: 36px 24px; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; border: 1px solid var(--vocab-line); border-radius: 16px;
+  background: var(--vocab-paper); text-align: center;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 4%, transparent); }
+.vocab-practice .vocab-word { min-height: 64px; max-width: 100%; padding: 0; border: 0;
+  background: transparent; color: var(--vocab-ink); font-family: Georgia, serif;
+  font-size: clamp(32px, 5vw, 46px); line-height: 1.4; font-weight: 400;
+  overflow-wrap: anywhere; cursor: pointer; }
+.vocab-practice :is([data-vocab-sub], [data-vocab-round-sub]) {
+  margin: 12px 0 22px; color: var(--vocab-sub); font-family: Georgia, serif; font-size: 18px; }
+.vocab-practice :is([data-vocab-back], [data-vocab-round-back]) {
+  min-height: 3em; margin: 0; max-width: 100%; font-size: 18px; line-height: 1.5;
+  overflow-wrap: anywhere; }
+.vocab-practice .vocab-controls { display: flex; justify-content: center;
+  flex-wrap: wrap; gap: 12px; margin-top: 14px; }
+.vocab-practice button:not(.vocab-word) { min-height: 44px; padding: 10px 16px;
+  border: 1px solid var(--vocab-line); border-radius: 10px; background: var(--vocab-paper);
+  color: var(--vocab-ink); font: inherit; cursor: pointer; }
+.vocab-practice button.vocab-primary { background: var(--vocab-accent);
+  color: var(--accent-ink); border-color: var(--vocab-accent); }
+.vocab-practice .vocab-secondary { justify-content: flex-start; margin-top: 24px; }
+.vocab-practice :is(.vocab-hint, [data-vocab-save-status]) { margin: 16px 0 0;
+  color: var(--vocab-sub); font-size: 12px; line-height: 1.7; }
+.vocab-practice button:focus-visible { outline: 2px solid var(--vocab-accent);
+  outline-offset: 3px; }
+.vocab-practice button:disabled { opacity: .5; cursor: default; }
+.vocab-practice [hidden] { display: none !important; }
+.vocab-practice .vocab-fallback { padding-left: 22px; }
+.vocab-practice .vocab-concealed { visibility: hidden; }
+
+@media (max-width: 736px) {
+  .vocab-practice { padding: 18px 14px; }
+  .vocab-practice .vocab-heading { align-items: flex-start; gap: 8px; }
+  .vocab-practice .vocab-status { font-size: 10px; padding: 6px 8px; }
+  .vocab-practice .vocab-face { padding: 28px 14px; min-height: 250px; }
+  .vocab-practice .vocab-controls { gap: 8px; }
+  .vocab-practice button:not(.vocab-word) { padding: 10px 12px; font-size: 13px; }
+}

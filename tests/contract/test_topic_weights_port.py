@@ -1,13 +1,14 @@
-"""M6 topic-weight aggregation and incremental-growth contract."""
+"""M6 aggregation and single-index attribution (``contracts/topic_weights.md``)."""
 
 from __future__ import annotations
 
 import copy
 import json
 import os
+import runpy
+import shutil
 import subprocess
 import sys
-import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +16,11 @@ from unittest.mock import patch
 
 import yaml
 
-from ky.exam.topic_weights import aggregate_topic_weights
+from ky.exam.topic_weights import (
+    aggregate_topic_weights,
+    apply_distributions_to_index,
+    distributions_from_weights,
+)
 from ky.knowledge import KnowledgePoint, load_knowledge_points, nearest_ancestor_with_scope
 from ky.models import ContractError
 from ky.workspace import load_workspace
@@ -23,6 +28,8 @@ import tools.apply_knowledge_weights as apply_weights
 
 
 ROOT = Path(__file__).resolve().parents[2]
+APPLY_TOOL = Path("tools/apply_knowledge_weights.py")
+APPLY_BASELINE = "598aa33b9a9c5fe6c4936a9785367cd4c17021b5"
 
 
 def _inputs() -> tuple[dict, dict, dict, dict]:
@@ -108,12 +115,21 @@ def _run_apply_weights(root: Path, weights_path: Path) -> int:
         return apply_weights.main()
 
 
-def _copy_weight_tool_fixture(clone: Path, source: str) -> Path:
+def _write_legacy_weight_tool(clone: Path, source: str) -> Path:
     tools_dir = clone / "tools"
     tools_dir.mkdir(parents=True)
     tool_path = tools_dir / "apply_knowledge_weights.py"
     tool_path.write_text(source, encoding="utf-8")
-    shutil.copyfile(ROOT / "tools" / "verify_408_index.py", tools_dir / "verify_408_index.py")
+    (tools_dir / "verify_408_index.py").write_text(
+        "# Only for the historical tools' import.\n"
+        "from ky.exam.topic_weights import WEIGHT_SUM_TOLERANCE\n",
+        encoding="utf-8",
+    )
+    return tool_path
+
+
+def _copy_weight_tool_fixture(clone: Path, source: str) -> Path:
+    tool_path = _write_legacy_weight_tool(clone, source)
     shutil.copyfile(ROOT / "kaoyan.workspace.yaml", clone / "kaoyan.workspace.yaml")
     weights_target = clone / "data" / "review_weights" / "topic_weights.json"
     weights_target.parent.mkdir(parents=True, exist_ok=True)
@@ -122,9 +138,9 @@ def _copy_weight_tool_fixture(clone: Path, source: str) -> Path:
     return tool_path
 
 
-def _run_apply_tool(tool_path: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run_apply_tool(tool_path: Path, cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        [sys.executable, str(tool_path)],
+        [sys.executable, str(tool_path), *args],
         cwd=cwd,
         capture_output=True,
         check=False,
@@ -134,8 +150,6 @@ def _run_apply_tool(tool_path: Path, cwd: Path) -> subprocess.CompletedProcess[s
                 filter(None, [str(ROOT), os.environ.get("PYTHONPATH", "")])
             ),
         },
-        text=True,
-        encoding="utf-8",
     )
 
 
@@ -488,6 +502,66 @@ class TopicWeightsPortContractTests(unittest.TestCase):
                 "entries"
             ][0]
             self.assertIsNone(national_entry["knowledge_point_id"])
+
+    def _apply_tool_baseline(self) -> str:
+        source = subprocess.run(
+            ["git", "show", f"{APPLY_BASELINE}:{APPLY_TOOL.as_posix()}"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+            text=True,
+            encoding="utf-8",
+        ).stdout
+        self.assertIn("def apply_to_index(", source)
+        self.assertIn("from verify_408_index import WEIGHT_SUM_TOLERANCE", source)
+        return source
+
+    def test_apply_distributions_to_one_index_matches_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            index_path = directory / "draft.json"
+            _write_source_index(index_path, "national")
+            index = json.loads(index_path.read_bytes())
+            key = index["entries"][0]["question_id"]
+            weights = {"per_question": {key: {"distribution": {"later": 0.5, "earlier": 0.5}}}}
+            distributions = distributions_from_weights(weights)
+
+            legacy_script = _write_legacy_weight_tool(directory, self._apply_tool_baseline())
+            with patch.object(sys, "path", sys.path.copy()), patch.dict(sys.modules):
+                sys.modules.pop("verify_408_index", None)
+                legacy_apply = runpy.run_path(str(legacy_script))["apply_to_index"]
+            expected = legacy_apply(index_path, distributions)
+
+            result = apply_distributions_to_index(index, distributions)
+            self.assertEqual(result, expected)
+            self.assertIs(result["data"], index)
+            self.assertEqual(index["entries"][0]["knowledge_point_id"], "later")
+
+    def test_apply_cli_stdout_and_index_bytes_match_fixed_baseline(self) -> None:
+        baseline = self._apply_tool_baseline()
+        current = (ROOT / APPLY_TOOL).read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as temporary:
+            clone = Path(temporary)
+            tool_path = _copy_weight_tool_fixture(clone, baseline)
+            initial = _index_bytes(clone)
+            old_check = _run_apply_tool(tool_path, clone, "--check")
+            self.assertEqual(old_check.returncode, 0, old_check.stderr)
+            self.assertEqual(_index_bytes(clone), initial)
+            old_write = _run_apply_tool(tool_path, clone)
+            self.assertEqual(old_write.returncode, 0, old_write.stderr)
+            expected = _index_bytes(clone)
+
+            for path, data in initial.items():
+                (clone / "data" / "exam_questions" / path).write_bytes(data)
+            tool_path.write_text(current, encoding="utf-8")
+            new_check = _run_apply_tool(tool_path, clone, "--check")
+            self.assertEqual(new_check.returncode, 0, new_check.stderr)
+            self.assertEqual(new_check.stdout, old_check.stdout)
+            self.assertEqual(_index_bytes(clone), initial)
+            new_write = _run_apply_tool(tool_path, clone)
+            self.assertEqual(new_write.returncode, 0, new_write.stderr)
+            self.assertEqual(new_write.stdout, old_write.stdout)
+            self.assertEqual(_index_bytes(clone), expected)
 
     def test_national_index_bytes_match_fixed_baseline(self) -> None:
         baseline = subprocess.run(

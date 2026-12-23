@@ -22,7 +22,7 @@ For each entry this sets:
 A question missing from `per_question` is left completely untouched (still null /
 not_assigned) and reported separately -- this script does not guess a mapping for it.
 
-A distribution whose weights don't sum to 1.0 within tools.verify_408_index's own
+A distribution whose weights don't sum to 1.0 within the shared M6
 WEIGHT_SUM_TOLERANCE is refused for that entry (not silently renormalised) and reported;
 every other entry in the same file still gets written.
 
@@ -35,71 +35,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
 
-from verify_408_index import WEIGHT_SUM_TOLERANCE  # noqa: E402
+from ky.exam.topic_weights import (  # noqa: E402
+    apply_distributions_to_index,
+    distributions_from_weights,
+)
 from ky.workspace import load_workspace  # noqa: E402
 
 TOPIC_WEIGHTS = ROOT / "data" / "review_weights" / "topic_weights.json"
-
-NATIONAL_QUESTION_KEY = re.compile(r"^([a-z][a-z0-9]*)-(\d{4})-(\d+)$")
-PAPER_QUESTION_KEY = re.compile(
-    r"^([a-z][a-z0-9]*)-([a-z][a-z0-9]*)-(\d{4})-(\d+)$"
-)
-
-
-def load_distributions() -> dict[tuple[str, str, str, int], dict[str, float]]:
-    """Key by (subject, year, source, number), independent of question-ID padding."""
-    raw = json.loads(TOPIC_WEIGHTS.read_text(encoding="utf-8"))
-    out: dict[tuple[str, str, str, int], dict[str, float]] = {}
-    for key, value in raw["per_question"].items():
-        match = PAPER_QUESTION_KEY.fullmatch(key)
-        if match:
-            subject, paper_source, year, number = match.groups()
-        else:
-            match = NATIONAL_QUESTION_KEY.fullmatch(key)
-            if not match:
-                raise ValueError(f"unparseable per_question key: {key!r}")
-            subject, year, number = match.groups()
-            paper_source = "national"
-        out[(subject, year, paper_source, int(number))] = value["distribution"]
-    return out
-
-
-def argmax(distribution: dict[str, float]) -> str:
-    """First key achieving the maximum weight, in the distribution's own key order.
-
-    95/432 real distributions have an exact tie for the top weight, so the tie-break rule
-    is not a corner case here -- it has to match tools/verify_408_index.py's own
-    `max(kpw, key=lambda k: kpw[k])` exactly, or the two would disagree on which entries
-    are valid. Both use the same idiom over the same (insertion-ordered) dict, so they do.
-    """
-    return max(distribution, key=distribution.get)
-
-
-def _distribution_rejection(distribution: dict[str, float]) -> str | None:
-    if not distribution:
-        return "empty distribution"
-    bad_weights = [
-        node
-        for node, weight in distribution.items()
-        if isinstance(weight, bool)
-        or not isinstance(weight, (int, float))
-        or weight <= 0
-    ]
-    if bad_weights:
-        return f"non-positive weight(s) {bad_weights}"
-    total = sum(distribution.values())
-    if abs(total - 1.0) > WEIGHT_SUM_TOLERANCE:
-        return f"weights sum to {total:.6f}, not 1.0"
-    return None
-
 
 def _registered_indexes() -> list[Path]:
     workspace = load_workspace(ROOT / "kaoyan.workspace.yaml")
@@ -111,72 +59,13 @@ def _registered_indexes() -> list[Path]:
     return sorted(paths)
 
 
-def apply_to_index(
-    path: Path,
-    distributions: dict[tuple[str, str, str, int], dict[str, float]],
-) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    subject = data["subject_id"]
-    year = str(data["exam_year"])
-    paper_source = data.get("paper_source", "national")
-
-    written = 0
-    unchanged = 0
-    missing: list[str] = []
-    rejected: list[tuple[str, str]] = []
-    single = 0
-    spread = 0
-
-    for entry in data["entries"]:
-        key = (subject, year, paper_source, entry["number"])
-        distribution = distributions.get(key)
-        if distribution is None:
-            missing.append(entry["question_id"])
-            continue
-
-        rejection = _distribution_rejection(distribution)
-        if rejection is not None:
-            rejected.append((entry["question_id"], rejection))
-            continue
-
-        primary = argmax(distribution)
-        status = "assigned_multi_model" if len(distribution) == 1 else "assigned_unreviewed"
-
-        before = (
-            entry.get("knowledge_point_id"),
-            entry.get("knowledge_point_weights"),
-            entry.get("knowledge_point_status"),
-        )
-        after = (primary, dict(distribution), status)
-        if before == after:
-            unchanged += 1
-        else:
-            written += 1
-        entry["knowledge_point_id"] = primary
-        entry["knowledge_point_weights"] = dict(distribution)
-        entry["knowledge_point_status"] = status
-        if len(distribution) == 1:
-            single += 1
-        else:
-            spread += 1
-
-    return {
-        "data": data,
-        "written": written,
-        "unchanged": unchanged,
-        "missing": missing,
-        "rejected": rejected,
-        "single": single,
-        "spread": spread,
-    }
-
-
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="dry run: report only, write nothing")
     args = ap.parse_args()
 
-    distributions = load_distributions()
+    weights = json.loads(TOPIC_WEIGHTS.read_text(encoding="utf-8"))
+    distributions = distributions_from_weights(weights)
     targets = _registered_indexes()
     if not targets:
         print("no registered exam indexes", file=sys.stderr)
@@ -186,7 +75,8 @@ def main() -> int:
     any_rejected = False
 
     for path in targets:
-        result = apply_to_index(path, distributions)
+        index = json.loads(path.read_text(encoding="utf-8"))
+        result = apply_distributions_to_index(index, distributions)
         totals["written"] += result["written"]
         totals["unchanged"] += result["unchanged"]
         totals["missing"] += len(result["missing"])

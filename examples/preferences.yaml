@@ -1,0 +1,12 @@
+schema_version: 1  # 偏好文件格式版本，目前只接受整数 1。
+# mentioned_only：默认没学，原话提到这科学了才算。
+# studied_unless_denied：有可见心得就算学过，原话表明没学才不算。
+# 两种规则只管有课科目，卡片科目不受影响。
+evidence_rule: mentioned_only
+timezone: UTC  # 改为自己所在的 IANA 时区名。
+run:
+  mode: manual  # manual 手动运行；scheduled 定时运行。
+  # window: {start: "07:00", end: "23:15"}  # scheduled 时必填，按上面的时区；manual 不写。
+sync: local  # local 本机看课，不调站点脚本；site 通过站点脚本拉取、发布。
+gap_new_cards: {}  # 卡片科目 → true 照常出新词批；false 不出（缺省）；仅管阶段后的空档期。
+card_batch_size: {}  # 卡片科目 → 每批张数（正整数）；未写的卡片科目每批 15 张。

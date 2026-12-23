@@ -6,6 +6,9 @@
 
 ## 1. 职责与边界
 
+2026-12-02：`learning_context`（包括 `initial_stage` 自述阶段读模型）与 `daily_content` 移到
+M36 `load_learning_view`（见 `contracts/daily_learning_content.md`），M33 视图不再包含这两个键。
+
 把现在散在 CLI 私有函数里的计算提成**公开端口**，让 CLI 与网页调用同一份代码：
 
 1. **读**：某一天的预算、冻结、复习选择与每项的题、复盘提醒、当天是否已记录 → 一个映射（§3）。
@@ -19,22 +22,27 @@
 - 从 `ky/__main__.py` / `ky/pacing/cli.py` 提出（放在非 CLI 模块，名字由实现定，规格只定职责）：
   (a) 预检计算：已加载的配置、队列、工作区（可为 `None`）、路线、课表、当日预算、用量与裁剪 / 冻结策略 → 预检结果与 `preflight --json` 映射；
   (b) 出题：已加载的队列、完成事件、题库、真题索引与 (a) 的结果 → `review-questions --json` 的 `reviews` 列表；
-  (c) 复盘状态：已加载的复盘设置、预算、`state.plans` → `{base_minutes, base_source, next_review, unreported_cycles}`；
+  (c) 复盘状态（现位于 M28 `ky.pacing.port.pacing_status_result`）：已加载的复盘设置、预算、当前周期与缺报周期
+      → `{base_minutes, base_source, next_review, unreported_cycles}`；
   (d) 记录管线：工作区（可为 `None`）、完成事件、存储路径、配置 → 现有 `day-plan record` 报告映射（冻结锁存 → 写事件 → 推进）。
 - CLI 保留自己的参数、可选注册表、显式路径覆盖（`--config`、`--items`、`--usage`、`--store` 等）与打印，只把计算换成上述函数。
-- `load_today(workspace, day)` 是给网页用的**装配**：只走"已登记工作区 + 各命令缺省参数"这一条路，读取后调用 (a)–(c)。
+- `load_today(workspace, day)` 只走"已登记工作区 + 各命令缺省参数"这一条路，读取后调用 (a)(b)，
+  并用 M28 的报告状态组装复盘提醒。网页通过 M36 读视图消费这份映射。
 CLI 输出与固定基线 **`60a4fd2`** 逐字节一致（§6）。
 
 ## 2. 公开接口
 
 ```python
-load_today(workspace: Workspace, day: date) -> Mapping          # §3；只读
+load_today(workspace: Workspace, day: date) -> dict             # §3；只读端口
 load_queue_view(workspace: Workspace, day: date) -> Mapping      # §8；只读（第二版）
 today_view_hash(view: Mapping) -> str                            # §3.2
 record_day(workspace: Workspace, day: date, outcomes: Mapping[str, str],
            *, study_minutes: int | None, expected_view_hash: str,
            submitted_review_ids: Sequence[str] = ()) -> Mapping   # §4
 advance_recorded_day(workspace: Workspace, day: date) -> Mapping                   # §4.1
+pick_review_questions(workspace: Workspace, items: Sequence[ReviewItem], *,
+                      day: date, config: KaoyanConfig | None = None,
+                      pending: Sequence[CompletionEvent] = ()) -> tuple[QuestionPick, ...]
 ```
 
 M26 增加：`set_day_minutes(path, day: date, minutes: int | None) -> None`（§5）。
@@ -45,7 +53,30 @@ M26 增加：`set_day_minutes(path, day: date, minutes: int | None) -> None`（�
   `state.review_queue`、`state.plans`）未登记 → `ContractError`。
 - 同一次调用里每个来源**只读一次**（已知缺陷 2）；`record_day` 内部重新调用 `load_today` 一次，用这一份结果构造完成事件，不再另读。
 
+### 2.1 结构化复习取题（8c-1）
+
+`pick_review_questions` 只读，为调用方给的候选逐项取题，返回与输入同序；不裁剪、不推进、不补题。
+空输入返回空元组；可传已读 `config`，避免同一次规划重复读 M8。`day` 是业务日，复用今日视图
+的当前完成历史和 M50 轮次，不是历史时间点回放。题库、真题索引、完成历史和启用后的 M50
+重学记录各按需读取一次。第一次复习（`learned`）也按原规则取改编题。
+预演可通过 `pending` 传入尚未落盘的完成事件，与磁盘历史一起计算轮次和已用题，不写入事件。
+知识树读取失败以带来源路径的 `ContractError` 报告，不视为没有题。
+
+- `ReadyQuestion`：`review_id`、`question_ref`、`check`（`past_question` 或 `exercise`）、
+  `question_level`、`question_type`、`estimated_minutes`、`display`。真题题型取索引
+  `question_type`，展示为 `exam_year`、`number`、`locator`；改编题有非空 `choices` 则题型为
+  `single_choice`，否则为 `None`，展示是原题目字段。新手估时字段名由 8d 定，本包恒返回 `None`。
+- `MissingQuestion`：`review_id` 与 `reason`，分别为未登记题库 `no_bank`、没有可取题目
+  `no_question`、适用改编题组全部停用 `all_retired`。不是从旧中文提示反推。
+
+`QuestionPick` 是两者的联合类型。`load_review_question_sources` 加载公共候选上下文；
+`review_question_picks` 与 `review_question_records` 复用同一套候选规则。旧
+`build_review_questions` 仍返回原有字典，保留旧状态提示及序列化字段（对照 `8d9f6f6`）。
+
 ## 3. 今日视图映射（`load_today`）
+
+2026-10-11 的条件扩展 `learning_context` 自 2026-12-02 起由 M36 `load_learning_view` 提供，
+不再是 `load_today` 的键。显式启用 M44 时，M33 仍读取 M19 学习上下文供动态会话使用（§10）。
 
 ```
 {schema_version: 1,
@@ -122,7 +153,7 @@ M26 增加：`set_day_minutes(path, day: date, minutes: int | None) -> None`（�
 
 - `minutes` 为 0–1440 的整数（排除布尔）或 `None`（删除该日条目，回到课表 / 基数）；删除不存在的条目 → `ContractError`。
 - 读当前文件一次并按 M26 规则校验；改一项；以规范形式序列化（`schema_version: 1`、`days` 按日期升序、ISO 字符串键）；
-  `ky/storage/atomic.replace_bytes` 原子替换。**注释不保留**（规格写明）。文件不存在 → `ContractError`（登记即必须存在，同 M26）。
+  `ky/file_io/atomic.replace_bytes` 原子替换。**注释不保留**（规格写明）。文件不存在 → `ContractError`（登记即必须存在，同 M26）。
 - 不限制日期范围；"只能改今天及以后"是网页的规则（`contracts/web.md` §4），CLI 不用这个函数。
 
 ## 6. 不变的部分与对照
@@ -172,3 +203,32 @@ sol 第 274 轮复审 FAIL（R1 恢复命令须保留显式路径、R2 冻结已
 - 空集合保持全部键在：数字 0、列表空、`by_subject` 空。不读投影、不缓存。
 - 参数先校验再运算（`AGENTS.md` 已知缺陷 6）：非 `Workspace` / 非 `date` → `ContractError`，带参数名路径。
 - **不改 `load_today` 的输出、不改 CLI 的任何一行输出**（§6 的固定基线对照继续覆盖 CLI）。
+
+### 8.1 可选题目装配（用户 2026-10-13）
+
+`load_queue_view(workspace, day, *, include_questions=False)` 的缺省调用保持上述摘要形状。
+`include_questions=True` 时，只为 `selected` 各项增加 `review`，内容与同日同输入的
+`load_today(...)["reviews"]` 对应记录一致。复用本次已读来源和 M9 入选结果，
+通过 M31 加载、选题；不重复读取队列、不重算预算、不改变任何状态。参数须为布尔值。
+缺题时保留 M31 真实缺题状态，不能生成虚假题目或登记为完成。
+
+## 9. M36 每日学习内容读模型
+
+2026-12-02：`daily_content` 移到 M36 `load_learning_view`，M33 `load_today` 不再附加这个键。
+
+## 10. 显式启用的 M44 动态会话（用户 2026-10-18）
+
+存在有效且启用的 `state.plans/review_session_policy.json` 时，M33 与带工作区的
+CLI 采用 M44 整科临时计时单元进行同一次 M9 裁剪；冻结判定仍读取原始任务。
+未启用时本节不生效，既有输出保持不变。
+
+`preflight.review_session` 与队列顶层 `review_session` 为同值快照，含每科请求分钟、
+实际入选分钟、原成员身份、待安排身份、时间依据与实际词卡。每来源一次读取后复用。
+五桶的 count/minutes 此时描述 M9 临时计时单元；selected/reviews 和 backlog.details
+展开回原任务身份，不能用五桶 count 当作题数。待安排明细完整保留，remaining_count=0；
+其中 estimated_minutes 仍是原任务存储值，不作为当天会话时间，页面使用组级 minutes。
+原始任务的真实结果仍逐项记录；临时计时单元不能写回队列或当作整组完成事件。
+没有到期词汇项时，`preflight.selected` / `deferred` 与五桶计数可能含临时单元
+`vocabulary-session:<subject_id>`（M44）；它不是 review_id，不在 `reviews` 里，不能写进
+`review_outcomes` 或完成事件。
+M36 直接复用该会话的实际词卡与分钟，不再次抽词。公式与启用边界见 M44 契约。

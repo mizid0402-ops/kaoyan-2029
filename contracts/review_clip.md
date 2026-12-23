@@ -11,6 +11,7 @@
 
 | 接口 | 作用 |
 |---|---|
+| `rank_due_reviews(config, items, today, *, seven_day_usage=None) -> tuple[ReviewItem, ...]` | 只取已到期的 `queued` 项，按 §4.1 的八级键排序，不裁剪或推进 |
 | `select_daily_reviews(config, items, today, *, seven_day_usage=None, policy=None, daily_minutes_override=None, subject_review_quotas=None) -> ClipResult` | 从到期项中选出今天做的复习 |
 | `ReviewPolicy(urgent_overdue_days=3, urgent_defer_count=2)` | 紧急阈值（与 `ky.models.ReviewPolicy` 同名不同类） |
 | `ClipResult` | 一天的裁剪结果（§5） |
@@ -25,13 +26,14 @@
 |---|---|
 | `config` | M8 校验过的 `KaoyanConfig` |
 | `items` | 复习项元组或列表；`review_id` 唯一性由加载器保证，本函数不再查 |
-| `today` | 调用方给的日期 |
+| `today` | 调用方必须提供 `date`；本模块不检查它的类型 |
 | `seven_day_usage` | 科目 → 最近 7 天已用分钟；缺省或缺科目按 0；不设上限 |
 | `policy` | 缺省 `ReviewPolicy()` |
 | `daily_minutes_override` | 当天总分钟；`None` 时用 `config.default_daily_minutes` |
 | `subject_review_quotas` | 科目 → 当天常规复习配额（D10）；`None` 表示按配置比例 |
 
-入口检查，按顺序，第一处失败即抛出：
+入口检查，按顺序，第一处失败即抛出。`rank_due_reviews` 只做第 1 条。
+`select_daily_reviews` 复用它，正常输出不变（对照提交 `8d9f6f6`）。
 
 1. `validate_items_against_config`：复习项的 `subject_id` 不在配置里，或指向未启用科目 →
    `ContractError`，路径 `items[<序号>].subject_id`。

@@ -61,6 +61,10 @@ cadence:
 M33 今日提醒复用 `load_pacing_report_state(settings, today, plans_root)`：返回未报告周期元组和已存在且校验过的报告映射，
 按周期终日键控；每个已存在报告只读取一次。`missing_report_cycles(...)` 保留同一筛选与校验行为，只返回周期元组。
 
+`ky.pacing.port.pacing_status_result(settings, budget, cycle, missing)` 只用已加载的上下文生成
+`pacing status` 的字段：`base_minutes`、`base_source`、`next_review`、`unreported_cycles`。
+该端口于 2026-12-02 从 M33 移入 M28。
+
 | 字段 | 类型 | 计算口径 |
 |---|---|---|
 | `schema_version` | 1 | |
@@ -320,3 +324,11 @@ M19 日输入包：`availability` 字段在 `state.availability`、`state.timeta
 | R14 恢复缺固定候选 | 采纳：§6.1 意图保存已校验的完整候选路线与摘要；恢复只发布它，不读当前设置；生效日已过时打印说明 |
 | R15 `settings.pacing` 的本地登记 | 采纳：§8；`contracts/workspace.md` §2.6 允许键在 M28 实现时同步加入 |
 | 建议 1–5（基线夹具、端口清单、意图身份、manifest 一次读、字段落点） | 采纳：§3 表、§6.1 表、§6.2、§9；端口同步清单写进实现任务书 |
+
+## M34/M35 规划依据扩展（2026-10-11）
+
+登记学习记录或诊断模块时，复盘输入增加与 M19 相同的 `learning_context`。
+提案可增加 `learning_response` 和 `diagnostic_response`，条件必需性、原文引用和
+覆盖规则遵循 `contracts/planner_port.md`。提交前按当前输入校验，持续负担可以影响
+后续规划数量；具体困难提供补练内容依据。原有 `rationale` 仍引用 report 指标。
+未登记时旧输入和提案结构不变；不写掌握度或 FSRS 历史。

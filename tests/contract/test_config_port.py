@@ -663,5 +663,165 @@ class DayBudgetResolutionTests(unittest.TestCase):
         )
 
 
+# Last commit before M50-A1: the config code has no question_levels block (AGENTS.md 12a).
+QUESTION_LEVELS_BASELINE = "3ec1b7b88d51c28e6bb239872a977dc69052a2ff"
+
+
+class QuestionLevelsConfigTests(unittest.TestCase):
+    """M50-A1 ``question_levels`` block (contracts/config.md §2.3a)."""
+
+    def rejected(self, document: Any) -> ContractError:
+        with self.assertRaises(ContractError) as caught:
+            validate_config(document)
+        return caught.exception
+
+    def test_missing_block_means_disabled_and_true_is_parsed(self) -> None:
+        self.assertIs(validate_config(_document()).question_levels.enabled, False)
+        document = _document()
+        document["question_levels"] = {}
+        self.assertIs(validate_config(document).question_levels.enabled, False)
+        document["question_levels"] = {"enabled": False}
+        self.assertIs(validate_config(document).question_levels.enabled, False)
+        document["question_levels"] = {"enabled": True}
+        self.assertIs(validate_config(document).question_levels.enabled, True)
+
+    def test_shape_unknown_key_and_non_bool_enabled_are_rejected_with_paths(self) -> None:
+        cases = (
+            (None, "question_levels"),
+            ([], "question_levels"),
+            ({"extra": True}, "question_levels.extra"),
+            ({"enabled": 1}, "question_levels.enabled"),
+            ({"enabled": 0}, "question_levels.enabled"),
+            ({"enabled": "true"}, "question_levels.enabled"),
+            ({"enabled": None}, "question_levels.enabled"),
+        )
+        for value, path in cases:
+            document = _document()
+            document["question_levels"] = value
+            with self.subTest(value=value):
+                self.assertEqual(self.rejected(document).path, path)
+
+    def test_block_is_checked_right_after_review_policy_and_before_budget_fields(self) -> None:
+        document = _document()
+        document["question_levels"] = {"enabled": 1}
+        document["project_id"] = ""
+        self.assertEqual(self.rejected(document).path, "question_levels.enabled")
+        document = _document()
+        document["question_levels"] = {"enabled": 1}
+        document["review_policy"] = None
+        self.assertEqual(self.rejected(document).path, "review_policy")
+
+    def test_mapping_omits_the_block_unless_enabled(self) -> None:
+        from ky.models import config_to_mapping
+
+        document = _document()
+        self.assertNotIn("question_levels", config_to_mapping(validate_config(document)))
+        document["question_levels"] = {"enabled": False}
+        self.assertNotIn("question_levels", config_to_mapping(validate_config(document)))
+        document["question_levels"] = {"enabled": True}
+        self.assertEqual(config_to_mapping(validate_config(document))["question_levels"],
+                         {"enabled": True})
+
+    def test_disabled_config_and_mapping_equal_the_fixed_baseline(self) -> None:
+        from dataclasses import asdict
+
+        from ky.models import config_to_mapping
+        from tests._baseline_harness import fixed_source, load_isolated
+
+        source = fixed_source(
+            ROOT, QUESTION_LEVELS_BASELINE, "ky/models.py",
+            lambda data: b"question_levels" not in data and b"def config_to_mapping" in data,
+        )
+        old = load_isolated(source, "models")
+        raw = _document()
+        old_config = old.validate_config(copy.deepcopy(raw))
+        new_config = validate_config(copy.deepcopy(raw))
+        self.assertEqual(old.config_to_mapping(old_config), config_to_mapping(new_config))
+        # Everything the old config carried is carried unchanged by the new one.
+        old_fields = asdict(old_config)
+        new_fields = asdict(new_config)
+        self.assertEqual({key: new_fields[key] for key in old_fields}, old_fields)
+
+
+# Last commit before M50-A2: the config code has no daily_run block (AGENTS.md 12a).
+DAILY_RUN_BASELINE = "6aabf3a74693d2bb3018a19c33c2c66fc22c40bf"
+
+
+class DailyRunConfigTests(unittest.TestCase):
+    """M50-A2 ``daily_run`` block (contracts/config.md §2.3b)."""
+
+    def rejected(self, document: Any) -> ContractError:
+        with self.assertRaises(ContractError) as caught:
+            validate_config(document)
+        return caught.exception
+
+    def test_missing_block_means_the_default_and_values_are_parsed(self) -> None:
+        default = validate_config(_document()).daily_run.question_gen_max_calls
+        self.assertEqual(default, 3)
+        for block, expected in (({}, default), ({"question_gen_max_calls": 1}, 1),
+                                ({"question_gen_max_calls": 7}, 7)):
+            document = _document()
+            document["daily_run"] = block
+            with self.subTest(block=block):
+                self.assertEqual(validate_config(document).daily_run.question_gen_max_calls,
+                                 expected)
+
+    def test_shape_unknown_key_and_non_positive_integers_are_rejected_with_paths(self) -> None:
+        cases = [(None, "daily_run"), ([], "daily_run"), ({"extra": 1}, "daily_run.extra")]
+        cases += [({"question_gen_max_calls": value}, "daily_run.question_gen_max_calls")
+                  for value in (0, -1, True, False, 3.0, "3", None, [3])]
+        for value, path in cases:
+            document = _document()
+            document["daily_run"] = value
+            with self.subTest(value=value):
+                self.assertEqual(self.rejected(document).path, path)
+
+    def test_block_is_checked_after_question_levels_and_before_budget_fields(self) -> None:
+        document = _document()
+        document["daily_run"] = {"question_gen_max_calls": 0}
+        document["project_id"] = ""
+        self.assertEqual(self.rejected(document).path, "daily_run.question_gen_max_calls")
+        document["question_levels"] = {"enabled": 1}
+        self.assertEqual(self.rejected(document).path, "question_levels.enabled")
+
+    def test_mapping_carries_the_block_only_when_it_is_not_the_default(self) -> None:
+        from ky.models import config_to_mapping
+
+        default = validate_config(_document()).daily_run.question_gen_max_calls
+        for block in (None, {}, {"question_gen_max_calls": default}):
+            document = _document()
+            if block is not None:
+                document["daily_run"] = block
+            with self.subTest(block=block):
+                self.assertNotIn("daily_run", config_to_mapping(validate_config(document)))
+        document = _document()
+        document["daily_run"] = {"question_gen_max_calls": default + 2}
+        self.assertEqual(config_to_mapping(validate_config(document))["daily_run"],
+                         {"question_gen_max_calls": default + 2})
+
+    def test_default_config_and_mapping_equal_the_fixed_baseline(self) -> None:
+        from dataclasses import asdict
+
+        from ky.models import config_to_mapping
+        from tests._baseline_harness import fixed_source, load_isolated
+
+        source = fixed_source(
+            ROOT, DAILY_RUN_BASELINE, "ky/models.py",
+            lambda data: b"daily_run" not in data and b"def config_to_mapping" in data,
+        )
+        old = load_isolated(source, "models")
+        for extra in ({}, {"question_levels": {"enabled": True}},
+                      {"review_policy": {"algorithm": "fsrs"}}):
+            raw = {**_document(), **extra}
+            old_config = old.validate_config(copy.deepcopy(raw))
+            new_config = validate_config(copy.deepcopy(raw))
+            with self.subTest(extra=sorted(extra)):
+                self.assertEqual(old.config_to_mapping(old_config),
+                                 config_to_mapping(new_config))
+                old_fields = asdict(old_config)
+                self.assertEqual({key: asdict(new_config)[key] for key in old_fields},
+                                 old_fields)
+
+
 if __name__ == "__main__":
     unittest.main()

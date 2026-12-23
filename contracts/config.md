@@ -4,6 +4,11 @@
 2026-09-27 的代码如实写出（WP-S1，不改行为）。与旧文档冲突时以本规格与代码为准；
 冲突清单见 `review/rounds/round-151-ws1-specs-opus.md`。
 
+> 修订（2026-11-10，M50-A1）：根键增为八个，新增可选块 `question_levels`（§2.3a，缺省关闭；
+> 关闭时配置解析与回写的字节不变）。
+> 修订（2026-11-10，M50-A2）：根键增为九个，新增可选块 `daily_run`（§2.3b，目前只有 `question_gen_max_calls`，缺省 3；
+> 值为缺省时回写的字节不变）。
+
 M8 全部是纯函数：不读系统时钟、不取随机数；除 `load_config(path)` 读取调用方给出的那一个
 文件外不做 IO。同样输入永远得到同样输出。
 
@@ -33,6 +38,13 @@ M8 全部是纯函数：不读系统时钟、不取随机数；除 `load_config(
 
 配置文件是 UTF-8 YAML，根是映射。工作区登记键为 `settings.exam_config`（可选登记）。
 
+### M14 CLI 配置来源
+
+`ky preflight` 与 `ky snapshot` 的 `--config` 可省略。给出 `--config` 时只加载该显式
+路径，且先于工作区发现校验；省略时，CLI 发现一次工作区并加载其
+`settings.exam_config`。登记缺失、目标文件缺失或配置无效均以契约错误退出 2；CLI 不猜测
+配置路径。工作区对象传给后续队列与路线读取，避免同一命令重复加载注册表。
+
 ```yaml
 schema_version: 1
 project_id: kaoyan-2029
@@ -41,6 +53,10 @@ review_reserve_ratio: 0.45
 hard_max_ratio: 0.60
 review_policy:            # 可省略
   self_rating_mode: strict
+question_levels:          # 可省略；缺省关闭
+  enabled: false
+daily_run:                # 可省略；缺省 question_gen_max_calls: 3
+  question_gen_max_calls: 3
 subjects:
   - subject_id: math1
     display_name: 数学一
@@ -51,7 +67,7 @@ subjects:
 
 ### 2.1 根字段
 
-根允许的键恰为下表七个；其他键一律拒绝。除 `review_policy` 外均必填，缺失时按该字段的
+根允许的键恰为下表九个；其他键一律拒绝。除 `review_policy`、`question_levels`、`daily_run` 外均必填，缺失时按该字段的
 类型检查报错（例如 `expected an integer, got NoneType`），路径是字段名。
 
 | 字段 | 类型 | 取值 | 含义 |
@@ -63,6 +79,8 @@ subjects:
 | `hard_max_ratio` | 数 | 有限，`(0, 1]`，无容差，且 `>= review_reserve_ratio` | 复习硬上限比例 |
 | `subjects` | 列表 | 非空 | 科目，见 §2.2 |
 | `review_policy` | 映射 | 可省略；省略等于 `{}` | 见 §2.3 |
+| `question_levels` | 映射 | 可省略；省略等于 `{}`（关闭） | 见 §2.3a |
+| `daily_run` | 映射 | 可省略；省略等于 `{}`（全部缺省） | 见 §2.3b |
 
 旧键 `total_daily_minutes`：拒绝并提示改名（B6，用户 2026-09-29）。配置中出现该键时，
 无论是否同时出现 `default_daily_minutes`，均以路径 `total_daily_minutes` 报 `ContractError`，
@@ -102,6 +120,25 @@ subjects:
 `review_policy.algorithm` 拒绝；省略时行为与输出逐字节不变。`review_policy: null` 不等于省略：它不是映射，以路径
 `review_policy` 拒绝。该档位由 M10 `LadderSm2Algorithm` 消费（`contracts/review_progress.md`）。
 
+### 2.3a `question_levels`（M50-A1，2026-11-10）
+
+只允许键 `enabled`；其他键以路径 `question_levels.<键>` 拒绝。`enabled` 必须是真正的布尔值
+（`1`、`0`、`"true"`、`null` 都拒绝，路径 `question_levels.enabled`），缺省 `false`；
+块缺省、空映射 `{}`、`enabled: false` 都等于关闭。`question_levels: null` 与
+`review_policy: null` 一样不是映射，以路径 `question_levels` 拒绝。开启后复习题按复习轮次取
+（`contracts/question_supply.md`、`contracts/question_bank.md` §5a）。
+
+`config_to_mapping(config)`（M19 / M28 输入包用的映射）只在 `enabled` 为真时带 `question_levels` 块；
+关闭时映射与旧版逐字节一致，输入包哈希不变。
+
+### 2.3b `daily_run`（M50-A2，2026-11-10）
+
+只允许键 `question_gen_max_calls`；其他键以路径 `daily_run.<键>` 拒绝。`question_gen_max_calls` 是每天补题 AI 调用上限
+（M47 补题步骤，`contracts/daily_run.md`；与课程自己的 `ai_calls` 分开计数），必须是真正的整数且 `>= 1`
+（`true`、`3.0`、`"3"`、`0`、负数都拒绝，路径 `daily_run.question_gen_max_calls`），缺省 `3`。
+块缺省或 `{}` 等于全部缺省；`daily_run: null` 与其他块一样不是映射，以路径 `daily_run` 拒绝。
+`config_to_mapping` 只在块的值不是缺省时才带 `daily_run`，缺省时映射与旧版逐字节一致，输入包哈希不变。
+
 ### 2.4 跨字段规则
 
 全部单字段检查通过后依次检查：
@@ -123,6 +160,8 @@ subjects:
 3. 根的未知键；
 4. `schema_version`；
 5. `review_policy`（先映射、再未知键、再档位值）；
+5a. `question_levels`（先映射、再未知键、再 `enabled` 为布尔）；
+5b. `daily_run`（先映射、再未知键、再 `question_gen_max_calls` 为 `>= 1` 的整数）；
 6. `project_id`、`default_daily_minutes`、`review_reserve_ratio`、`hard_max_ratio`、
    `hard_max_ratio >= review_reserve_ratio`、`hard_max_ratio > 0`；
 7. `subjects` 为非空列表（字符串 / 字节串不算列表）；
@@ -170,6 +209,8 @@ M14 CLI 把 `ContractError` 报为 `contract violation: ...` 并退出 2。
 `weight_of(id)` 返回其权重。
 
 ## 5. 新学分钟切分
+
+`ky.schedule.budget.proportional_split(minutes, weights)` 公开同一精确最大余数切分，不加保底。
 
 `allocate_new_content(config, new_content_minutes, *, floor_policy="strict")
 -> tuple[SubjectAllocation, ...]`

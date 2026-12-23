@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 
 import yaml
@@ -14,10 +15,12 @@ import yaml
 from ky.models import ContractError
 from ky.schedule.vocab_channel import (
     VocabChannelError,
+    ordered_word_groups,
     preview_batch,
     remaining_pool,
 )
-from ky.workspace import load_workspace
+from ky.vocabulary_review import confirm_batch
+from ky.workspace import WORKSPACE_FILENAME, load_workspace
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = REPO_ROOT / "kaoyan.workspace.yaml"
@@ -32,7 +35,61 @@ def _registry_with_vocab(directory: Path, vocab_rel: str) -> Path:
     return registry
 
 
+def word_workspace_document(subject_id: str) -> dict:
+    return {
+        "schema_version": 2,
+        "subjects": {subject_id: {"name": "Synthetic", "study_mode": "cards",
+                                 "cards": "vocabulary", "features": ["vocabulary"]}},
+        "reference": {"knowledge_trees": {}, "exam_indexes": {}, "paper_shapes": {},
+                      "ledger": "ledger.yaml", "vocabulary_db": "words.sqlite"},
+        "materials": {"raw_root": "raw"}, "products": {},
+        "state": {"review_queue": "queue", "plans": "plans", "vocabulary_review": "practice"},
+        "staging": "staging", "projection": "projection.sqlite",
+    }
+
+
+def write_word_bank(db: Path, words, *, alternates=(), listed=True, list_only=()):
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("""CREATE TABLE words (
+            word_id, word_form, lemma, lemma_confidence, total_count, year_count,
+            family_total_count, is_stopword, in_directions)""")
+        by_word = {word: len(words) + 1 - i for i, word in enumerate(words)}
+        forms = [(word, word, amount) for word, amount in by_word.items()]
+        forms.extend((form, lemma, 0) for form, lemma in alternates)
+        con.executemany("INSERT INTO words VALUES (?, ?, ?, 'rule', ?, 1, ?, 0, 0)",
+                        [(i, form, lemma, count, by_word[lemma])
+                         for i, (form, lemma, count) in enumerate(forms)])
+        if listed:
+            con.execute("CREATE TABLE source_entries "
+                        "(entry_id INTEGER PRIMARY KEY, word_form_norm, word_form_original, rank)")
+            order = (*list_only, *reversed(words), *(form for form, _ in alternates))
+            con.executemany("INSERT INTO source_entries VALUES (NULL, ?, ?, ?)",
+                            [(word.casefold(), word, i) for i, word in enumerate(order, 1)])
+        con.commit()
+
+
 class VocabularyPortContractTest(unittest.TestCase):
+    def test_ordered_groups_excludes_confirmed_words_with_or_without_list(self):
+        words = ("root", "hazel", "birch", "aspen")
+        excluded = {"ROOTS", "HAZEL"}
+        for listed in (True, False):
+            with self.subTest(listed=listed), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                sid = "flash"
+                registry = root / WORKSPACE_FILENAME
+                registry.write_bytes(yaml.safe_dump(word_workspace_document(sid)).encode())
+                ws = load_workspace(registry)
+                write_word_bank(ws.vocabulary_db, words, alternates=(("roots", "root"),),
+                                listed=listed, list_only=("listonly",))
+                confirm_batch(ws, sid, date(2027, 1, 5), "synthetic",
+                              [{"word": word, "meaning": "test", "pronunciation": "test"}
+                               for word in sorted(excluded)], evidence="synthetic")
+                limit = len(words) + 1
+                actual = ordered_word_groups(ws.vocabulary_db, limit=limit,
+                                             excluded_words=excluded)
+                self.assertTrue(actual)
+                self.assertFalse({"root", "roots", "hazel"} & {row.word for row in actual})
+
     def test_replacement_reads_another_registered_relative_path(self) -> None:
         original_workspace = load_workspace(REGISTRY)
         original_db = original_workspace.require("reference.vocabulary_db")

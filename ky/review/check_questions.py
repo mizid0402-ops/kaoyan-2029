@@ -35,6 +35,8 @@ def _subject_for(workspace: Workspace, knowledge_point_id: str) -> str:
 
 
 def _read_topic_weights(workspace: Workspace) -> Mapping[str, Any]:
+    if workspace.topic_weights is None:
+        return {}
     key = "reference.topic_weights"
     document = _read_json(workspace.require(key), key)
     if not isinstance(document, Mapping):
@@ -359,6 +361,13 @@ def _read_candidates_for_ids(
 def _read_index_entries(
     workspace: Workspace, subject: str,
 ) -> list[tuple[object, str]]:
+    # Question source (N0-3 §1): textbook_only never reads an index; partial_recall reads one
+    # only when registered. Both then fall back to AI consolidation questions.
+    question_source = workspace.subject_profiles[subject].question_source
+    if question_source == "textbook_only":
+        return []
+    if question_source == "partial_recall" and subject not in workspace.exam_indexes:
+        return []
     key = f"reference.exam_indexes.{subject}"
     result = []
     for path in workspace.require_all(key):

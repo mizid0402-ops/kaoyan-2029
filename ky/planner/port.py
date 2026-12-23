@@ -16,29 +16,26 @@ from typing import Any, Mapping
 
 from ky.availability import availability_for_workspace
 from ky.freeze import FreezePolicy, assess_freeze, freeze_to_mapping, latch_active
+from ky.learning_context import planning_learning_context
 from ky.models import (
     ContractError, KaoyanConfig, config_to_mapping, load_config, load_yaml_text,
 )
+from ky.planner.learning import validate_diagnostic_response, validate_learning_response
 from ky.schedule.budget import DayBudget, allocate_new_content, resolve_day_budget
 from ky.schedule.planning import RoutePlan, parse_route_plan, route_plan_to_mapping
 from ky.schedule.review_clip import ReviewPolicy, preflight_to_mapping, select_daily_reviews
 from ky.schedule.state_snapshot import build_snapshot, snapshot_to_mapping
-from ky.storage.atomic import replace_bytes
-from ky.storage.day_plan_store import DayPlanStore, StorageError, parse_day_plan
-from ky.storage.route_store import RoutePlanStore
+from ky.file_io.atomic import replace_bytes
+from ky.file_io.canonical_json import canonical_json_bytes
+from ky.freeze.event_store import FreezeEventStore
+from ky.plan_store.day import DayPlanStore, parse_day_plan
+from ky.plan_store.route import RoutePlanStore
 from ky.storage.review_shards import load_review_queue
 from ky.timetable import timetable_for_workspace
 from ky.workspace import Workspace, load_workspace
 
 _ACTOR_RE = re.compile(r"^ai:[a-z0-9][a-z0-9._-]*$")
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def canonical_json_bytes(value: Mapping[str, Any]) -> bytes:
-    """Serialize JSON for input hashing using the M19 byte-level contract."""
-    return json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-    ).encode("utf-8")
 
 
 def _build_input_data(day: date, config: KaoyanConfig, workspace: Workspace) -> dict[str, Any]:
@@ -53,7 +50,7 @@ def _build_input_data(day: date, config: KaoyanConfig, workspace: Workspace) -> 
     day_budget = resolve_day_budget(
         day, config, availability, route, timetable, pacing_initial=pacing_settings,
     )
-    plans_store = DayPlanStore(workspace.write_target("state.plans"))
+    plans_store = FreezeEventStore(workspace.write_target("state.plans"))
     latched = latch_active(plans_store.freeze_events())
     freeze = assess_freeze(day, config, review_items, FreezePolicy(), latched=latched)
     snapshot = build_snapshot(config, review_items, today=day, workspace=workspace)
@@ -69,7 +66,7 @@ def _build_input_data(day: date, config: KaoyanConfig, workspace: Workspace) -> 
     preflight_payload.pop("config")
     if freeze.frozen:
         preflight_payload["freeze"] = freeze_to_mapping(freeze)
-    return {
+    data = {
         "schema_version": 1,
         "kind": "planner_input",
         "day": day.isoformat(),
@@ -92,6 +89,10 @@ def _build_input_data(day: date, config: KaoyanConfig, workspace: Workspace) -> 
         # twice could mix two revisions into one package (sol round 114).
         "route_plan": _route_plan_for_day(day, route),
     }
+    context = planning_learning_context(workspace, day)
+    if context is not None:
+        data["learning_context"] = context
+    return data
 
 
 def _availability_mapping(
@@ -155,6 +156,9 @@ def route_planner_input_data(
         "state_snapshot": snapshot_to_mapping(snapshot),
         "current_route": route_plan_to_mapping(current) if current is not None else None,
     }
+    context = planning_learning_context(workspace, day)
+    if context is not None:
+        data["learning_context"] = context
     return data, hashlib.sha256(canonical_json_bytes(data)).hexdigest()
 
 
@@ -232,8 +236,9 @@ def _proposal_header(
     raw: Mapping[str, Any], *, path: Path, kind: str, payload_key: str,
 ) -> tuple[str, str, object]:
     expected = {"schema_version", "kind", "actor", "input_hash", payload_key}
-    if set(raw) != expected:
-        unknown = sorted(set(raw) - expected)
+    allowed = expected | {"learning_response", "diagnostic_response"}
+    if not expected <= set(raw) or set(raw) - allowed:
+        unknown = sorted(set(raw) - allowed)
         missing = sorted(expected - set(raw))
         detail = f"unknown field {unknown[0]!r}" if unknown else f"missing field {missing[0]!r}"
         raise ContractError(detail, path.as_posix())
@@ -334,11 +339,17 @@ def apply_staged_proposal(
     digest = proposal["input_hash"]
     if digest is not None:
         _validate_input_package(digest, plan.day, staging_root)
-        _, current_digest = planner_input_data(
+        current_package, current_digest = planner_input_data(
             plan.day, config_path=config_path, workspace=workspace,
         )
         if current_digest != digest:
             raise ContractError("输入已变化，请基于新输入包重新提案", proposal_path.as_posix())
+        validate_learning_response(
+            proposal.get("learning_response"), current_package.get("learning_context"),
+        )
+        validate_diagnostic_response(
+            proposal.get("diagnostic_response"), current_package.get("learning_context"),
+        )
     return _apply(plan, actor=proposal["actor"], input_hash=digest, store=store)
 
 
@@ -429,10 +440,16 @@ def apply_staged_route_proposal(
         ) from exc
     if input_day.isoformat() != day_value:
         raise ContractError("route input package day must be an ISO date", input_path.as_posix())
-    _, current_digest = route_planner_input_data(
+    current_package, current_digest = route_planner_input_data(
         input_day, config_path=config_path, workspace=workspace,
     )
     if current_digest != digest:
         raise ContractError("输入已变化，请基于新输入包重新提案", proposal_path.as_posix())
+    validate_learning_response(
+        raw.get("learning_response"), current_package.get("learning_context"),
+    )
+    validate_diagnostic_response(
+        raw.get("diagnostic_response"), current_package.get("learning_context"),
+    )
 
     return _apply_route_plan(plan, actor=actor, input_hash=digest, store=store)

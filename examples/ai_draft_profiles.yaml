@@ -1,0 +1,24 @@
+schema_version: 1
+default: local-cli
+profiles:
+  local-cli:
+    type: command
+    # 也可传入 {error_file}；没有纠错信息时该路径没有文件。
+    argv: ["claude", "-p", "按 {task_file} 的说明做，结果只写到 {reply_file}"]
+    processing: remote
+    timeout_seconds: 1800
+  some-openai-compatible:
+    type: openai_chat
+    base_url: "https://api.example.com/v1"
+    model: "model-name"
+    api_key_env: "EXAMPLE_API_KEY"
+    processing: remote
+    timeout_seconds: 300
+  some-anthropic-compatible:
+    type: anthropic_messages
+    base_url: "https://api.example.com/v1"
+    model: "model-name"
+    api_key_env: "EXAMPLE_API_KEY"
+    max_tokens: 4096
+    processing: remote
+    timeout_seconds: 300

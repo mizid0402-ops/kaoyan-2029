@@ -1,0 +1,29 @@
+{
+  "plan_id": "demo:2026-10-01:g@demo-r1:l@demo-r1:stage-1",
+  "items": [
+    {
+      "requirement_id": "demo.req.binary-search-bounds",
+      "variant_id": "demo-v1",
+      "lesson_blocks": [
+        {
+          "id": "concept",
+          "content": "二分查找的核心不是背诵模板，而是维护一个始终包含目标答案的候选区间（循环不变式）。把区间定义先钉死，所有边界加一减一就会自然唯一。"
+        },
+        {
+          "id": "principle",
+          "content": "以左闭右开区间 [lo, hi) 为例：初始 lo = 0, hi = len(a)。循环条件为 lo < hi；取 mid = lo + (hi - lo) // 2。若 a[mid] < target，说明 mid 及其左侧都不可能是首个 >= target 的位置，更新 lo = mid + 1；否则 mid 仍有可能是答案，收缩右界为 hi = mid。退出时 lo == hi 即为答案位置。"
+        },
+        {
+          "id": "worked_example",
+          "content": "合成示例：数组 a = [2, 4, 4, 7, 9]，查找首个 >= 4 的下标。\n- 初始 [0, 5)，mid = 2，a[2] = 4 >= 4 -> 收缩为 [0, 2)\n- 第二步 [0, 2)，mid = 1，a[1] = 4 >= 4 -> 收缩为 [0, 1)\n- 第三步 [0, 1)，mid = 0，a[0] = 2 < 4 -> 收缩为 [1, 1)，退出，返回 1。"
+        },
+        {
+          "id": "transfer_and_pitfalls",
+          "content": "常见误区：1）区间写成闭区间 [lo, hi] 却沿用 hi = mid 导致死循环；2）查找目标大于所有元素时未检查返回下标是否越界（lo == len(a)）。迁移练习：把判定条件换成 a[mid] <= target 即可得到首个 > target 的位置。"
+        }
+      ],
+      "prompt": "请使用左闭右开区间 [lo, hi) 写出在升序数组 a 中查找首个 >= target 下标的伪代码，并说明为何当 hi = mid 时不会出现死循环。",
+      "pass_criterion": "区间初始化为 [0, n)，循环条件 lo < hi，分支为 lo = mid + 1 与 hi = mid；能指出 lo < hi 时 mid 严格小于 hi，故区间长度每轮严格缩小。"
+    }
+  ]
+}

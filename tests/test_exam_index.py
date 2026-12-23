@@ -34,6 +34,13 @@ LEDGER = ROOT / "data" / "materials.yaml"
 PAPER = ROOT / "data" / "raw_materials" / "cs408" / "past_papers_thirdparty" / "408_2024_paper_rebuild.pdf"
 ANSWER = ROOT / "data" / "raw_materials" / "cs408" / "quiz_pages" / "cs408_quiz_2024.html"
 
+# The only 408 rows whose structuring right the user granted on purpose (2026-11-11: "may_be_
+# structured can be true", so the adapted-question script can read the candidate exam
+# questions; the right is for local personal study use, display and redistribution stay off).
+# Every other row stays locked; adding a name here is the deliberate reversal this lock demands.
+STRUCTURING_GRANTED = frozenset({"cs408-paper-2023", "cs408-paper-2025",
+                                 "cs408-paper-2024-rebuild"})
+
 
 def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -143,7 +150,7 @@ class ExamIndexTest(unittest.TestCase):
             with self.subTest(resource=rid):
                 self.assertEqual(material.provenance.source_tier, "community_archive")
                 self.assertFalse(material.provenance.may_define_syllabus())
-                self.assertFalse(material.may_be_structured())
+                self.assertEqual(material.may_be_structured(), rid in STRUCTURING_GRANTED)
                 self.assertFalse(material.rights.may_display)
                 self.assertFalse(material.rights.may_redistribute)
                 self.assertTrue(material.verify_bytes(ROOT))
@@ -190,7 +197,7 @@ class ExamIndexTest(unittest.TestCase):
             with self.subTest(resource=rid):
                 self.assertEqual(material.provenance.source_tier, "trusted_reprint")
                 self.assertFalse(material.provenance.may_define_syllabus())
-                self.assertFalse(material.may_be_structured())
+                self.assertEqual(material.may_be_structured(), rid in STRUCTURING_GRANTED)
                 self.assertFalse(material.rights.may_display)
                 self.assertFalse(material.rights.may_redistribute)
                 self.assertTrue(material.rights.may_store,

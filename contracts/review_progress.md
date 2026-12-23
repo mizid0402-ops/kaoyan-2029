@@ -1,5 +1,8 @@
 # 端口规格：复习推进（M10）
 
+M10 实现：`ky/schedule/queue_advance.py` 推进队列，`ky/schedule/completion_store.py` 保存完成事件；
+队列文件由 M65 `ky/storage/review_shards.py` 管理。
+
 对应决议：`docs/阶段2.5-接缝收口.md` §七 D3、D8′、D9；`README.md` 硬不变量③；
 `docs/评审结论与实施契约.md` §4.3。
 
@@ -9,8 +12,16 @@
 缺少该字段仍写 v2，保持既有文件字节不变；填 `0` 是有效记录。v1、v2、v3 均可读取，v1/v2 读取为 `study_minutes=None`。
 每条 `reviews` 记录包含非空 `review_id`、ISO 日期
 `completed_on` 和 `check`。`check` 取 `past_question`（真题）、`exercise`（练习题）、
-`recall_vs_notes`（默写后对照）或 `none`（未核对）。当 `check` 不是 `none` 时，必须提供
-`outcome`：`correct`、`partial` 或 `incorrect`。当 `check` 为 `none` 时，`outcome` 必须缺省。
+`recall_vs_notes`（默写后对照）、`assumed`（默认完成）或 `none`（未核对）。当 `check` 不是
+`none` 时，必须提供 `outcome`：`correct`、`partial` 或 `incorrect`；`assumed` 同样必填。
+当 `check` 为 `none` 时，`outcome` 必须缺省。
+
+`assumed` 的来源是用户决定 V3（`docs/默认学完与复习自动推进-设计书.md` §2.3），已被用户
+2026-11-13 修改：M45 `submit` 只记用户原话点名的复习项（`correct` / `partial` / `incorrect`，
+`check: assumed`）；仅当原话说“复习全部完成”时，才对当天有内容可做、未点名的项写
+`check: assumed, outcome: correct`（见 `contracts/daily_routine.md` 第 7a 节）。它只用于排课与到期推进，**不计入掌握度**：M30 推导档位时忽略 `assumed`
+记录（等同于这些记录不存在，用户决定 V4）；进度图与能力画像经 M30 读取，随之不受影响。
+`schema_version` 不因 `assumed` 改变：仍只由是否有 `study_minutes` 决定 v2/v3。
 
 `question_ref` 是可选字符串，用于引用核对材料，例如 `cs408-2023-1`。系统信任用户对照答案后
 声明的 `check` 和 `outcome`，不独立验证实际核对材料，因此 `question_ref` 可选。
@@ -24,6 +35,10 @@
 
 ## 推进端口
 
+`ky.schedule.queue_advance.advance_with(algorithm, item, completion) -> ReviewItem` 只计算单项
+后态，不读取或写入队列。它调用 `algorithm.advance`，并像 `advance_review_queue` 一样保留
+原末次复习日期与完成日期中的较晚者（原日期缺省时使用算法结果）。
+
 `ReviewAlgorithm` 定义 `progress_quality(completion)` 和
 `advance(item, completion) -> ReviewItem`。调用方依赖此协议；算法可替换，例如未来以 FSRS
 实现相同端口。`LadderSm2Algorithm(self_rating_mode="strict" | "lenient")` 在构造时接收策略；缺省
@@ -31,6 +46,8 @@
 
 对 `check != none`，推进用质量固定映射为 `correct -> 4`、`partial -> 3`、`incorrect -> 1`，
 再按现有 fixed-bootstrap 阶梯和 SM-2 Lite 公式推进。阶梯、公式及其既有边界保持不变。
+`assumed` 与 `past_question` / `exercise` / `recall_vs_notes` 使用完全相同的映射与推进路径，
+不引入新的算法分支；两种算法（阶梯与 FSRS）都是如此。
 
 对 `check == none`，按 D9 策略推进：
 
@@ -125,9 +142,10 @@ schema-2 manifest。未显式确认时拒绝升级。升级后只保证新写入
 | `correct` | `Rating.Good` |
 | `partial` | `Rating.Hard` |
 | `incorrect` | `Rating.Again` |
+| `check: assumed` + 上述任一 `outcome` | 与对应 `outcome` 相同（Good / Hard / Again） |
 | `check: none`（任何自评） | **不调用 FSRS**，记忆状态不变（硬不变量③） |
 
-`Rating.Easy` 不使用（没有对应的锚点结果）。
+`Rating.Easy` 不使用（没有对应的锚点结果）。`assumed` 只影响排课，M30 忽略（V4）。
 
 ### 复习项的 FSRS 状态
 

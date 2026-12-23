@@ -1,6 +1,7 @@
 # Port contract: real-question index
 
-Module: M5 (see `docs/模块地图.md`); implementation: `tools/verify_408_index.py`;
+Module: M5 (see `docs/模块地图.md`); implementation: `ky.exam.index_verify`;
+CLI: `tools/verify_408_index.py`;
 contract tests: `tests/contract/test_exam_index_port.py`.
 
 This language-independent specification defines each JSON file registered in
@@ -92,3 +93,15 @@ options, or explanations. Existing field sets are:
 Knowledge-point attribution weights are rounded to three decimal places when written. Their sum
 may differ from 1.0 by at most `0.005`, preserving the existing tolerance for accumulated rounding
 while rejecting missing or altered attribution.
+
+## 4. Python interface
+
+- `ky.exam.index_verify.verify(path, workspace, materials) -> list[str]` checks an index at
+  `path` (a `Path`) and returns the ordered problems, or `[]` on success. The index path need
+  not be registered. Pass a loaded `Workspace` and a dict of ledger items keyed by resource ID.
+- `ky.exam.index_verify.extract_408_answers(path) -> dict[int, str]` reads the answer-letter
+  anchors of a quiz page, keyed by question number. `ANSWER_READERS` maps registered
+  paper-shape reader names to reader functions.
+
+The CLI remains `py -3.12 tools/verify_408_index.py [--workspace PATH] [path ...]`.
+With no paths, it verifies the registered indexes; diagnostics and exit codes are unchanged.

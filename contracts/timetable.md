@@ -108,6 +108,12 @@ semesters:
 
 ## 4. 计算规则
 
+2026-10-16 M43补充：原课表与例外格式不变，独立`state.timetable_changes`保存单次课的移动。
+先按本节原始规则取得具体发生日的课程，再叠加该实际日期的移动，最后重算节次与分钟。
+follow只借用目标日原始基本规则，目标日和实际发生日的调课双向隔离。
+未登记或无调整的日期继续使用原计算路径；各读取方仍只加载一次M18课表。
+移动、冲突与撤销契约见`contracts/timetable_changes.md`。
+
 对日期 `D`：
 
 1. 找到区间包含 `D` 的学期；**没有 → 课表对这一天不发言**（结果为 `None`，下游回落当日基数，§6.1）。
@@ -228,7 +234,13 @@ TimetableCalendar
     .minutes_for(d, base_minutes) -> int | None      # 满足 DerivedDailyMinutes
     .minutes_between(start, end_exclusive, base_minutes) -> Mapping[date, int]   # 固定基数；区间内有课表覆盖的日子
     .sources -> Mapping[str, str]                    # 工作区根相对的 POSIX 路径 → 解析所用原始字节的 SHA-256
+    .original_course_slots(day) -> tuple[CourseSlot, ...]  # 实际发生日的原始逐节课程
+    .course_slots(day) -> tuple[CourseSlot, ...]      # M43调整后的逐节课程与原始身份
+    .course_changes -> CourseChanges | None         # M43一次加载的调整快照
 ```
+
+`CourseSlot`由M43公开导出，含学期、原始发生日、课程索引、原始节次、实际日期/节次与名称；
+`key`为原始身份元组。有效`.sources`还包含所读M43状态文件，沿用已有输入新鲜度机制。
 
 `DaySchedule` 字段：
 

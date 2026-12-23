@@ -23,12 +23,15 @@ from ky.availability import (
 )
 from ky.models import ContractError, load_config, load_review_items
 from ky.planner import port
+from ky.file_io.canonical_json import canonical_json_bytes
 from ky.schedule.budget import allocate_new_content
 from ky.schedule.longitudinal import DayPlan
 from ky.schedule.review_clip import select_daily_reviews
-from ky.storage.day_plan_store import DayPlanStore, StorageError
+from ky.file_io.records import StorageError
+from ky.plan_store.day import DayPlanStore
 from ky.storage.review_shards import ReviewShardStore
 from ky.workspace import WORKSPACE_FILENAME, load_workspace
+from tests._baseline_harness import legacy_cli_command, legacy_storage_imports
 from tests._fixtures import LegacyConfigView, git_source
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -361,7 +364,9 @@ class AvailabilityPortContractTests(unittest.TestCase):
         baseline_source = self._git_source("ky/planner/port.py")
         self.assertIn('"availability": None', baseline_source)
         baseline_module = types.ModuleType("planner_port_baseline")
-        exec(compile(baseline_source, "planner_port_baseline.py", "exec"), baseline_module.__dict__)
+        with legacy_storage_imports(ROOT):
+            exec(compile(baseline_source, "planner_port_baseline.py", "exec"),
+                 baseline_module.__dict__)
         old = baseline_module._build_input_data(
             DAY, LegacyConfigView(self.config).as_dataclass(), workspace
         )
@@ -370,8 +375,8 @@ class AvailabilityPortContractTests(unittest.TestCase):
         )
         self.assertIsNone(current["availability"])
         self.assertEqual(
-            port.canonical_json_bytes(current),
-            port.canonical_json_bytes(_rename_legacy_key(old)),
+            canonical_json_bytes(current),
+            canonical_json_bytes(_rename_legacy_key(old)),
         )
 
     def test_registered_input_package_exposes_source_and_matches_preflight_clip(self) -> None:
@@ -480,7 +485,7 @@ class AvailabilityPortContractTests(unittest.TestCase):
         json_output: bool = True,
     ):
         command = (
-            [sys.executable, str(script)]
+            legacy_cli_command(ROOT, script)
             if script else [sys.executable, "-m", "ky", "preflight"]
         )
         command.extend([

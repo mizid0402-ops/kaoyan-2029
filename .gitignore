@@ -6,6 +6,13 @@ __pycache__/
 # 本机 IDE / 会话配置（Claude Code 的 launch 配置与 worktrees）：个人本机状态，不上传
 .claude/
 
+# 本地开发用临时工作区副本
+.worktrees/
+
+# 公开版用户本地输入与运行状态目录
+local-inputs/
+state/
+
 # Logs and caches produced by preflight runs and review rounds.
 logs/
 cache/
@@ -44,14 +51,14 @@ data/routes/
 data/availability.yaml
 staging/
 
-# Public framework: real inputs and internal development artifacts stay local.
-data/
-state/
-local-inputs/
-review/
-AGENTS.md
-交接文档.md
-tools/archive/
-tools/migrations/
-tools/dispatch/
+# Source-derived study assets stay local; see public publication notes.
+data/structured_materials/
+data/english_vocabulary/
+data/review_weights/coder_outputs/report-*.md
 study-output/
+
+# Claude Code 本地开发配置与其他工具的本机残留：不上传（CLAUDE.md 与 .claude/ 同属一类）
+CLAUDE.md
+.wbapp_*.genie
+.workbuddy/
+.agent-goal-relay/

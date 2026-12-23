@@ -1,7 +1,7 @@
 """M28 pacing settings, periods, reports, and route conversion; see ``contracts/pacing_review.md``.
 
 Public interfaces: ``load_settings``, ``settings_for_workspace``, ``cycle_for_date``,
-``missing_report_cycles``, ``load_pacing_report_state``, ``build_report``,
+``missing_report_cycles``, ``load_pacing_report_state``, ``pacing_status_result``, ``build_report``,
 ``report_to_mapping``, and ``apply_pacing``.
 Report inputs are caller supplied.
 """
@@ -20,12 +20,12 @@ import yaml
 from ky.freeze.port import FreezeEvent, latch_active
 from ky.availability import Availability, DerivedDailyMinutes
 from ky.models import ContractError, KaoyanConfig, ReviewItem, load_yaml_text
-from ky.planner.port import canonical_json_bytes
+from ky.file_io.canonical_json import canonical_json_bytes
 from ky.schedule.budget import daily_base_minutes, resolve_day_budget
 from ky.schedule.completion import CompletionEvent
 from ky.schedule.longitudinal import DayPlan
 from ky.schedule.planning import Phase, RoutePlan, validate_route_plan
-from ky.storage.day_plan_store import DayPlanRecord
+from ky.plan_store.day import DayPlanRecord
 from ky.workspace import Workspace
 from ky.pacing.storage import read_report, report_path
 
@@ -233,6 +233,18 @@ def missing_report_cycles(settings: PacingSettings, today: date,
     """Return ended cycles before today's cycle that do not have saved reports."""
     missing, _reports = load_pacing_report_state(settings, today, plans_root)
     return missing
+
+
+def pacing_status_result(settings, budget, cycle, missing) -> dict[str, Any]:
+    """Build M28's CLI status fields from already loaded context."""
+    if settings is None or budget is None:
+        raise ContractError("pacing status context is incomplete", "pacing")
+    return {
+        "base_minutes": budget.base_minutes,
+        "base_source": budget.base_source,
+        "next_review": None if cycle is None else cycle.end.isoformat(),
+        "unreported_cycles": [item.end.isoformat() for item in missing],
+    }
 
 
 def load_pacing_report_state(

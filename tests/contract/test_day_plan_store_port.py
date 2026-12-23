@@ -11,10 +11,11 @@ repeated here.
 from __future__ import annotations
 
 import hashlib
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import yaml
@@ -24,14 +25,14 @@ from ky.models import load_config, load_review_items
 from ky.schedule.completion import CompletionEvent, ReviewCompletion, VocabProgress
 from ky.schedule.longitudinal import DayPlan
 from ky.schedule.monthly_close import close_month
-from ky.storage.day_plan_store import (
-    DayPlanStore,
-    StorageError,
-    advance_review_queue,
-    parse_day_plan,
-    preflight_review_queue,
-)
+from ky.file_io.records import StorageError
+from ky.freeze.event_store import FreezeEventStore
+from ky.plan_store.day import DayPlanStore, parse_day_plan
+from ky.schedule.completion_store import CompletionStore
+from ky.schedule.monthly_close_store import MonthCloseStore
+from ky.schedule.queue_advance import advance_review_queue, preflight_review_queue
 from ky.storage.review_shards import ReviewShardStore
+from tests._baseline_harness import fixed_source, load_isolated
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = load_config(ROOT / "tests" / "fixtures" / "config" / "config-minimal.yaml")
@@ -226,38 +227,140 @@ class WriteOnceRecordTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / "plans"
-        self.store = DayPlanStore(self.root, subject_weights=WEIGHTS)
+        self.completions = CompletionStore(self.root)
+
+    def test_event_file_and_writer_match_fixed_baseline(self) -> None:
+        baseline = fixed_source(
+            ROOT, "ab5b2da", "ky/schedule/completion_store.py",
+            lambda raw: b"data = yaml_bytes(_completion_event_mapping(event))" in raw
+            and b"def event_file(" not in raw,
+        )
+        old_module = load_isolated(baseline, "completion_store")
+        self.addCleanup(sys.modules.pop, old_module.__name__, None)
+        old = old_module.CompletionStore(self.root.with_name("before"))
+        day = load_review_items(REVIEWS_SOURCE)[0].due_date
+        next_day = day + timedelta(days=1)
+        events = (
+            CompletionEvent(day, vocab=VocabProgress(delivered_words=("sample",))),
+            CompletionEvent(next_day,
+                            (ReviewCompletion("sample", next_day, "exercise", "partial",
+                                              "question", completion_id="submission"),),
+                            study_minutes=0),
+        )
+        for event in events:
+            expected = Path(old.write_completion_event(event).path).read_bytes()
+            name, data = self.completions.event_file(event)
+            self.assertEqual(name, f"{event.day:%Y-%m}/completion--{event.day}.yaml")
+            self.assertFalse((self.root / name).exists())
+            path = Path(self.completions.write_completion_event(event).path)
+            self.assertEqual(path, self.root / name)
+            self.assertEqual(data, expected)
+            self.assertEqual(path.read_bytes(), expected)
 
     def test_completion_events_and_month_close_live_in_their_month_directory(self) -> None:
-        later = self.store.write_completion_event(CompletionEvent(
+        later = self.completions.write_completion_event(CompletionEvent(
             day=DAY, vocab=VocabProgress(delivered_words=("later",)),
         ))
-        self.store.write_completion_event(CompletionEvent(day=EARLIER_DAY))
+        self.completions.write_completion_event(CompletionEvent(day=EARLIER_DAY))
         month = _month_dir(self.root, DAY)
         later_path = month / f"completion--{DAY.isoformat()}.yaml"
         self.assertEqual(later.path, later_path.as_posix())
         self.assertIsNone(later.version)
         self.assertEqual(later.sha256, _digest(later_path.read_bytes()))
         self.assertEqual(
-            [event.day for event in self.store.load_month_completions(DAY.year, DAY.month)],
+            [event.day for event in self.completions.load_month_completions(DAY.year, DAY.month)],
             [EARLIER_DAY, DAY],
         )
-        self.assertEqual(self.store.load_month_completions(DAY.year + 1, DAY.month), ())
+        self.assertEqual(self.completions.load_month_completions(DAY.year + 1, DAY.month), ())
 
-        closed = self.store.write_month_close(
+        closed = MonthCloseStore(self.root).write_month_close(
             close_month(DAY.year, DAY.month, [_plan(DAY)], subject_weights=WEIGHTS),
         )
         self.assertEqual(closed.path, (month / "month_close.yaml").as_posix())
         self.assertIsNone(closed.version)
 
     def test_freeze_and_resume_payloads_must_be_mappings(self) -> None:
-        for writer, field_path in ((self.store.write_freeze_record, "freeze.status"),
-                                   (self.store.write_resume_record, "resume.resume")):
+        freeze = FreezeEventStore(self.root)
+        for writer, field_path in ((freeze.write_freeze_record, "freeze.status"),
+                                   (freeze.write_resume_record, "resume.resume")):
             with self.subTest(field_path=field_path):
                 with self.assertRaises(StorageError) as caught:
                     writer(DAY, ["not", "a", "mapping"])
                 self.assertEqual(caught.exception.path, field_path)
         self.assertFalse(self.root.exists())
+
+
+def _resume_item(review_id: str, reset: object) -> dict:
+    """The per-item shape of ``resume_plan_to_mapping`` (freeze.md)."""
+    return {"review_id": review_id, "tier": "possible_forgetting",
+            "old_due_date": "2026-09-01", "new_due_date": "2026-09-21",
+            "reset_for_relearning": reset}
+
+
+class ResumeResetsTests(unittest.TestCase):
+    """M50-A1 ``FreezeEventStore.resume_resets`` (contracts/freeze.md, resume resets)."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "plans"
+        self.store = FreezeEventStore(self.root)
+
+    def test_no_freeze_directory_means_no_resets(self) -> None:
+        self.assertEqual(self.store.resume_resets(), ())
+
+    def test_only_reset_items_of_resume_records_are_returned_in_day_then_sequence_order(
+        self,
+    ) -> None:
+        later, earlier = DAY, EARLIER_DAY
+        # Written later-day first so sequence order and day order disagree.
+        self.store.write_resume_record(later, {"items": [
+            _resume_item("b-kept", False), _resume_item("b-second", True),
+            _resume_item("b-first", True),
+        ]})
+        self.store.write_freeze_record(later, {"items": [_resume_item("f-ignored", True)]})
+        self.store.write_resume_record(earlier, {"items": [_resume_item("a-reset", True)]})
+        self.store.write_resume_record(later, {"items": [_resume_item("c-same-day", True)]})
+        resets = self.store.resume_resets()
+        self.assertEqual(
+            [(reset.day, reset.review_id) for reset in resets],
+            [(earlier, "a-reset"), (later, "b-second"), (later, "b-first"),
+             (later, "c-same-day")],
+        )
+
+    def test_record_without_items_or_with_empty_items_contributes_nothing(self) -> None:
+        self.store.write_resume_record(DAY, {"replanned": True})
+        self.store.write_resume_record(DAY, {"items": []})
+        self.assertEqual(self.store.resume_resets(), ())
+
+    def test_malformed_items_are_storage_errors_naming_the_record(self) -> None:
+        bad_records = (
+            ({"items": "not-a-list"}, "resume.items"),
+            ({"items": ["not-a-mapping"]}, "resume.items[0]"),
+            ({"items": [_resume_item("", True)]}, "resume.items[0].review_id"),
+            ({"items": [_resume_item(5, True)]}, "resume.items[0].review_id"),
+            ({"items": [_resume_item("x", 1)]}, "resume.items[0].reset_for_relearning"),
+            ({"items": [_resume_item("x", "true")]}, "resume.items[0].reset_for_relearning"),
+            ({"items": [{"review_id": "x"}]}, "resume.items[0].reset_for_relearning"),
+        )
+        for mapping, suffix in bad_records:
+            with self.subTest(mapping=mapping):
+                store = FreezeEventStore(
+                    Path(self.temporary.name) / f"plans-{suffix}-{id(mapping)}"
+                )
+                report = store.write_resume_record(DAY, mapping)
+                with self.assertRaises(StorageError) as caught:
+                    store.resume_resets()
+                self.assertEqual(caught.exception.path, f"{report.path}.{suffix}")
+
+    def test_event_path_and_sequence_checks_are_the_same_as_freeze_events(self) -> None:
+        report = self.store.write_resume_record(DAY, {"items": [_resume_item("x", True)]})
+        misplaced = Path(report.path).with_name("000009-resume--2026-09-20.yaml")
+        misplaced.write_bytes(Path(report.path).read_bytes())
+        with self.assertRaises(StorageError):
+            self.store.freeze_events()
+        with self.assertRaises(StorageError):
+            self.store.resume_resets()
 
 
 class ReviewQueueAdvancePathTests(unittest.TestCase):

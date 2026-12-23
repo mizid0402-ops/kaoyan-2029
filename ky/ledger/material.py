@@ -1,7 +1,7 @@
 """M2 material ledger from ``contracts/ledger.md``.
 
-Public interfaces: :func:`load_ledger`, :func:`validate_ledger`, and
-:func:`integrity_report`.
+Public interfaces: :func:`load_ledger`, :func:`validate_ledger`,
+:func:`append_material`, and :func:`integrity_report`.
 
 Material ledger: provenance, rights, and integrity for every source.
 
@@ -41,6 +41,7 @@ except ModuleNotFoundError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
 from ky.models import ContractError, load_yaml_text
+from ky.file_io.atomic import replace_bytes
 
 MATERIAL_SCHEMA_VERSION = 1
 
@@ -167,6 +168,10 @@ class LedgerError(ValueError):
     """Raised for a structurally or semantically invalid ledger entry."""
 
     def __init__(self, message: str, path: str = "") -> None:
+        # ``message`` is kept apart from the rendered text so a port that promises
+        # ``ContractError`` (``append_material``) can carry it over without the path
+        # appearing twice (once from us, once from ``ContractError``).
+        self.message = message
         self.path = path
         super().__init__(f"{path}: {message}" if path else message)
 
@@ -821,6 +826,172 @@ def load_ledger(
         source=resolved.as_posix(),
         subject_ids=allowed_subjects,
     )
+
+
+# --------------------------------------------------------------------------
+# ledger writes (design draft §3.6; contracts/ledger.md stays the read contract)
+# --------------------------------------------------------------------------
+
+
+def append_material(
+    ledger_path: str | Path,
+    entry: Mapping[str, Any],
+    *,
+    subject_ids: frozenset[str] | None = None,
+) -> Material:
+    """Append one validated material to a ledger file, then re-validate the file.
+
+    M2's contract (``contracts/ledger.md``) documents the ledger as read-only;
+    this port implements the write side that the daily orchestration (M45) needs
+    to register a generated vocabulary batch (design draft §3.6). The file is
+    read exactly once, the entry and the whole resulting document are validated,
+    the bytes are replaced atomically, and a failed re-validation restores the
+    original bytes. The original top-level shape (a list, or a mapping with
+    ``items``) is preserved.
+
+    ``subject_ids`` constrains the new entry only. The whole document is
+    re-validated the way every other read of the ledger validates it, so an
+    explicit set does not reject pre-existing category entries such as
+    ``subjects: ["general"]`` (round-319 T5). When omitted the workspace
+    registry supplies the new-entry set, exactly as for reads.
+    """
+    try:
+        resolved = Path(ledger_path)
+    except TypeError as exc:
+        # A non-path argument is a contract violation, not a ``TypeError`` traceback (AGENTS 6).
+        raise ContractError("expected path", "ledger_path") from exc
+    if not resolved.is_file():
+        raise ContractError(f"ledger file does not exist: {resolved}")
+    if not isinstance(entry, Mapping):
+        raise ContractError("expected a mapping", "entry")
+    if yaml is None:  # pragma: no cover - reading already requires PyYAML
+        raise ContractError("PyYAML is required to write the ledger")
+
+    source = resolved.as_posix()
+    original = _read_ledger_bytes(resolved, source)
+    raw = _parse_ledger_bytes(original, source)
+    entries = _ledger_entries(raw, source)
+    allowed_subjects = (
+        subject_ids if subject_ids is not None else _subject_ids_for_validation()
+    )
+
+    material = _appended_material(entry, entries, source, allowed_subjects)
+    # 新条目按 subject_ids 校验，整份台账按读取路径（含台账分类）校验：
+    # 已有条目的 subjects: ["general"] 不该阻止追加（round-319 T5）。
+    ledger_subjects = allowed_subjects | LEDGER_SUBJECT_CATEGORIES
+    _reject_duplicate_resource_id(raw, material, source, ledger_subjects)
+    document = _ledger_with_appended_entry(raw, entries, entry)
+    payload = yaml.safe_dump(
+        document,
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+    ).encode("utf-8")
+
+    replace_bytes(resolved, payload)
+    try:
+        load_ledger(resolved, subject_ids=ledger_subjects)
+    except LedgerError as exc:
+        _restore_ledger_bytes(resolved, original, exc)
+        raise _contract_error(exc) from exc
+    return material
+
+
+def _read_ledger_bytes(resolved: Path, source: str) -> bytes:
+    """The single byte read this write port gets; parsing reuses that text."""
+    try:
+        return resolved.read_bytes()
+    except OSError as exc:
+        raise ContractError(f"cannot read YAML: {exc}", source) from exc
+
+
+def _parse_ledger_bytes(data: bytes, source: str) -> Any:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ContractError(f"cannot read YAML: {exc}", source) from exc
+    return load_yaml_text(text, source=source)
+
+
+def _ledger_entries(raw: Any, source: str) -> Sequence[Any]:
+    entries = raw["items"] if isinstance(raw, Mapping) and "items" in raw else raw
+    if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+        raise ContractError("expected a list of materials", f"{source}.items")
+    return entries
+
+
+def _appended_material(
+    entry: Mapping[str, Any],
+    entries: Sequence[Any],
+    source: str,
+    subject_ids: frozenset[str] | None,
+) -> Material:
+    try:
+        return validate_material(
+            entry,
+            source=f"{source}.items[{len(entries)}]",
+            subject_ids=subject_ids,
+        )
+    except LedgerError as exc:
+        raise _contract_error(exc) from exc
+
+
+def _reject_duplicate_resource_id(
+    raw: Any,
+    material: Material,
+    source: str,
+    subject_ids: frozenset[str] | None,
+) -> None:
+    """Refuse a duplicate id before anything is written, so the file stays intact."""
+    try:
+        existing = validate_ledger(raw, source=source, subject_ids=subject_ids)
+    except LedgerError as exc:
+        raise _contract_error(exc) from exc
+    if any(candidate.resource_id == material.resource_id for candidate in existing):
+        raise ContractError(
+            f"resource_id {material.resource_id!r} already exists",
+            f"{source}.items[{len(existing)}].resource_id",
+        )
+
+
+def _ledger_with_appended_entry(
+    raw: Any,
+    entries: Sequence[Any],
+    entry: Mapping[str, Any],
+) -> Any:
+    appended = [*entries, entry]
+    if isinstance(raw, Mapping):
+        document = dict(raw)
+        document["items"] = appended
+        return document
+    return appended
+
+
+def _restore_ledger_bytes(
+    resolved: Path,
+    original: bytes,
+    failure: LedgerError,
+) -> None:
+    """Put the original bytes back after the appended file failed re-validation.
+
+    A failed restore is reported together with the validation failure rather
+    than swallowed: the ledger is what keeps a source explainable, so trading a
+    silent half-written file for a contract error naming both problems is the
+    honest option.
+    """
+    try:
+        replace_bytes(resolved, original)
+    except OSError as exc:
+        raise ContractError(
+            "appended ledger failed revalidation "
+            f"({failure.message}); the original bytes could not be restored: {exc}",
+            failure.path,
+        ) from exc
+
+
+def _contract_error(exc: LedgerError) -> ContractError:
+    """Present a ledger failure as ``ContractError`` without repeating the path."""
+    return ContractError(exc.message, exc.path)
 
 
 # --------------------------------------------------------------------------

@@ -18,7 +18,7 @@ from typing import Mapping
 import yaml
 
 from ky.models import ContractError
-from ky.storage.atomic import replace_bytes
+from ky.file_io.atomic import replace_bytes
 from ky.timetable import (
     Semester,
     Timetable,

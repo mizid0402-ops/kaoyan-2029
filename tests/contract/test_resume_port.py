@@ -18,7 +18,7 @@ from ky.freeze.resume import plan_resume, resume_plan_to_mapping
 from ky.models import load_config, load_review_items, scale_minutes
 from ky.schedule.completion import reset_for_relearning
 from ky.schedule.planning import Phase, RoutePlan
-from ky.storage.day_plan_store import DayPlanStore
+from ky.freeze.event_store import FreezeEventStore
 from ky.storage.review_shards import ReviewShardStore
 from ky.workspace import WORKSPACE_FILENAME, load_workspace
 
@@ -241,14 +241,14 @@ class ResumePortContractTests(unittest.TestCase):
         dry = run("--dry-run", "--json")
         self.assertEqual(dry.returncode, 0, dry.stderr.decode("utf-8"))
         self.assertEqual(queue.manifest_path.read_bytes(), manifest_before)
-        self.assertEqual(DayPlanStore(self.workspace.plans).freeze_events(), ())
+        self.assertEqual(FreezeEventStore(self.workspace.plans).freeze_events(), ())
 
         applied = run("--json")
         self.assertEqual(applied.returncode, 0, applied.stderr.decode("utf-8"))
         mapping = json.loads(applied.stdout)
         self.assertEqual(len(mapping["items"]), len(overdue))
         self.assertEqual(len(queue.load()), len(overdue))
-        plans = DayPlanStore(self.workspace.plans)
+        plans = FreezeEventStore(self.workspace.plans)
         self.assertEqual([event.kind for event in plans.freeze_events()], ["resume"])
         self.assertFalse(assess_freeze(DAY, self.config, queue.load()).frozen)
 
@@ -261,7 +261,7 @@ class ResumePortContractTests(unittest.TestCase):
         # The learner caught up while frozen: nothing to replan, but the latch must still lift.
         queue = ReviewShardStore(self.workspace.review_queue)
         queue.write((replace(self._item(1), due_date=DAY + timedelta(days=1)),))
-        plans = DayPlanStore(self.workspace.plans)
+        plans = FreezeEventStore(self.workspace.plans)
         frozen_on = DAY - timedelta(days=1)
         latched = assess_freeze(frozen_on, self.config, (), latched=True)
         plans.write_freeze_record(frozen_on, freeze_to_mapping(latched))
@@ -317,7 +317,7 @@ class ResumePortContractTests(unittest.TestCase):
             }
 
         queue = ReviewShardStore(self.workspace.review_queue)
-        plans = DayPlanStore(self.workspace.plans)
+        plans = FreezeEventStore(self.workspace.plans)
         frozen_on = DAY + timedelta(days=1)
         plans.write_freeze_record(frozen_on, {"latched": True})
         for queue_items in ((), (self._item(1, overdue_days=2),)):

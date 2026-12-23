@@ -3,6 +3,7 @@
 > 决议来源：用户 2026-10-01（§7）。**第二版（同日晚）**：A 真题门槛（§2）、B 按路线阶段目标算应到（§5）。状态：sol 259 初检 FAIL（M1 权重启用、M2 目标差距边界、M3 遗忘次数输出）→ 本版已改；
 > 同日用户改选"接 FSRS 并由它接管复习时间"（`contracts/review_progress.md`"FSRS 算法"），档位改按 FSRS 稳定度（§2）。
 > 需求依据：`review/requirements.md` §8.3、§8.4。展示由 M17 负责（`contracts/charts.md` §8）。
+> 2026-12-04 修订：新核心掌握度分栏（§6a），`full_exam` 的缺省输出不变。
 
 ## 1. 职责与边界
 
@@ -30,6 +31,19 @@
 **真题门槛**（第二版，用户 2026-10-01 选 A）：只有当该复习项在完成事件里至少有一次 `check: past_question` 且 `outcome: correct` 时，`m >= 30` 才算 `consolidated`；
 否则封顶为 `progressing`。改编题、练习、默写对照答对都不够（`contracts/question_bank.md` §2，修订后的 B10）。
 调用方从完成事件推出"真题答对过的复习项 ID 集合"传进来（M30 不读文件）。
+
+**assumed 完成记录不参与档位**（设计书 `docs/默认学完与复习自动推进-设计书.md` §0 V4、§2.3）：
+`check: assumed` 是"默认当作学完"的排课记录，V4 规定它**只用于排课**，掌握度只算真实作答，所以 M30 把这类记录视为不存在。
+调用方把"完成记录只有 assumed"的复习项 ID 集合通过可选参数 `assumed_review_ids` 传进来；命中项按"已入队即学过"落 `learned`，
+不论间隔 / FSRS 稳定度多大，真题答对也不升格；状态不是 `queued` / `scheduled` 的项仍按 §3 排除。
+真题门槛不变：只有真实的 `past_question` + `correct` 记录才算。混合项（既有真实完成又有 assumed）无法从纯函数反推，
+按现有规则计算——调用方只把"全部完成记录都是 assumed"的项放进集合。不传或传空集合时，
+所有输出与第二版在同一输入上逐字节一致（V4 增补不改变旧路径）。
+
+`item_level` 与 `subject_mastery` 的仅关键字参数 `consolidation_requires_exam` 缺省为 `True`，
+沿用上述真题门槛。传 `False` 时，`m >= 30` 即为 `consolidated`，不看真题答对记录；
+`assumed_review_ids` 命中的参与项仍是 `learned`。非布尔值报
+`ContractError("expected a boolean", "consolidation_requires_exam")`。
 
 ## 3. 知识点（叶子）的档位
 
@@ -76,10 +90,25 @@
 LEARNED_MAX_DAYS = 7          # interval < 7 → learned
 CONSOLIDATED_MIN_DAYS = 30    # interval >= 30 → consolidated
 WEAK_MIN_LAPSES = 2
+SOURCE_STATES = ("no_source", "unverified", "verified")
+SCHEDULE_TIERS = ("unlearned", "learned", "progressing", "stable")
 
-item_level(item: ReviewItem, past_question_passed: bool) -> str | None   # queued/scheduled → 档位；其余 None
+item_level(item: ReviewItem, past_question_passed: bool,
+           assumed_review_ids: Collection[str] = (), *,
+           consolidation_requires_exam: bool = True) -> str | None
+    # queued/scheduled → 档位；其余 None
 subject_mastery(subject_id, points, grammar, items, weights: Mapping[str, float] | None,
-                past_question_passed: Collection[str]) -> Mapping   # 真题答对过的 review_id 集合（§2）
+                past_question_passed: Collection[str],
+                assumed_review_ids: Collection[str] = (), *,
+                consolidation_requires_exam: bool = True) -> Mapping
+    # past_question_passed: 真题答对过的 review_id 集合（§2）
+    # assumed_review_ids: 完成记录只有 assumed 的 review_id 集合（§2，V4）；默认空集 = 旧行为
+subject_columns(subject_id: str, points: Sequence[KnowledgePoint], grammar: str,
+                items: Sequence[ReviewItem], question_source: str, *,
+                exercise_passed: Collection[str], past_question_passed: Collection[str],
+                quiz_correct: Sequence[Mapping[str, Any]] = (),
+                assumed_review_ids: Collection[str] = ()) -> dict[str, Any]
+    # 非 full_exam 科目的三栏映射（§6a）
 mastery_gap(subjects: Sequence[Mapping], today, route: RoutePlan | None) -> Mapping
     # {status: "ok" | "missing_route" | "no_targets",
     #  expected: {covered: "0.xxxx", consolidated: "0.xxxx"} | null,
@@ -100,6 +129,50 @@ mastery_gap(subjects: Sequence[Mapping], today, route: RoutePlan | None) -> Mapp
 
 参数先校验再运算（`AGENTS.md` 已知缺陷 6）：类型不对、`today` 不是 `date`、树语法未知 → `ContractError` 带参数名。
 
+## 6a. 非 `full_exam` 科目的分栏
+
+`subject_columns` 只接受 `partial_recall` 和 `textbook_only`。其他值（含 `full_exam`）报
+`ContractError("subject_columns is for partial_recall or textbook_only", "question_source")`；
+`full_exam` 科目仍用 `subject_mastery`。叶子、可学节点、跟踪节点和复习项引用清单沿用 §3。
+
+- `schedule`（调度稳定度）只说明排程。按 §3 取叶子自己或最近祖先的复习项组，组内取最低档：
+  §2 的 `m < 7` 为 `learned`，`7 <= m < 30` 为 `progressing`，`m >= 30` 为 `stable`，
+  不设真题门槛。`assumed_review_ids` 命中的项仍是 `learned`，无选中项为 `unlearned`。
+- `textbook`（教材要点核对）：两种题源都提供教材练习，只有 `unverified` 与 `verified`。
+- `exam`（真题验证）：`partial_recall` 有 `unverified` 与 `verified`；`textbook_only` 全为
+  `no_source`，真题答对记录不改变任何栏的状态。
+
+验证状态：`no_source` = 无此题源；`unverified` = 有题源、未验证；`verified` = 已验证（有真实答对）。
+未验证不等于答错；答错、部分对、`recall_vs_notes` 和 `assumed` 都不是验证证据。
+
+调用方从完成事件取 `exercise_passed`（`check: exercise` + `outcome: correct`）和
+`past_question_passed`（`check: past_question` + `outcome: correct`），均为 review_id 集合。
+M30 只取本科目、状态为 `queued` / `scheduled`、指向树中非跟踪节点的复习项作为证据；
+集合里没有对应项的 ID 忽略。前一集合的复习项所在知识点进教材栏证据，后一集合进真题栏证据。
+
+`quiz_correct` 接收 M71 `correct_answers` 的返回行，只看 `point_id`（非空字符串）和 `source`。
+`adapted` 行的点进教材栏证据，`past_question` 行的点进真题栏证据；测验不改排程或档位。
+非法字段报 `ContractError`，路径 `quiz_correct[i].point_id` 或 `quiz_correct[i].source`；
+非映射行报在首个必需字段 `quiz_correct[i].point_id`。树外点和跟踪节点分别记入
+`unknown_refs` 与 `tracker_refs`，先记录复习项引用，再记录测验引用，按首次出现顺序去重。
+
+有题源的栏在叶子自身或任一祖先有该栏证据时为 `verified`，否则为 `unverified`。
+祖先证据覆盖整棵子树，不会被更近的复习项盖掉。`lapses` 和 `weak` 按 §3 的调度选中组计算。
+
+```
+{subject_id, question_source,
+ leaves: {<leaf_id>: {schedule, lapses: int, weak: bool, textbook, exam}},
+ counts: {schedule: {unlearned, learned, progressing, stable},
+          textbook: {no_source, unverified, verified},
+          exam: {no_source, unverified, verified}},
+ weak_leaves: [leaf_id, ...],
+ unknown_refs, tracker_refs, excluded_refs}
+```
+
+`leaves` 与 `weak_leaves` 按树文件顺序；计数包含每栏的全部状态，未出现的记 0。
+即使启用了 `weighted_mastery`，分栏也只给计数，不加权，不给合成档位、`shares`、`covered` 或
+`ability`；调用方不把分栏科目传入 `mastery_gap`。本次不改已有调用方或展示。
+
 ## 7. 决议记录（用户 2026-10-01）
 
 | 问题 | 选择 |
@@ -110,6 +183,7 @@ mastery_gap(subjects: Sequence[Mapping], today, route: RoutePlan | None) -> Mapp
 | 应完成度 | 按时间从起点到考试线性推进 |（第一版）
 | 档位第二版 | A：已巩固须真题答对过（§2） |
 | 应到第二版 | B：按路线阶段末目标插值，覆盖与巩固两项（§5）；第一版的时间线性作废 |
+| 分栏 | 用户 2026-12-02 拍板第 6 条，N0-3 §3：非 `full_exam` 分三栏，不合成档位（§6a） |
 
 决策者自拟、待 sol 初检的细则：§2 档位按 `interval_days` 而不是 `repetitions`；§3 多项取最低、粗粒度向上继承、`suspended`/`retired` 不计；
 §4 章权重均摊到叶子、无权重叶子权重 0 并单列；能力值只算 `consolidated` 占比（不给"掌握中"折算分）；§5 起点 / 终点的取法与目标 = 全部巩固。

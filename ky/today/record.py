@@ -17,10 +17,11 @@ from ky.freeze import (
 from ky.freeze.port import overdue_review_items
 from ky.models import ContractError, validate_items_against_config
 from ky.schedule.completion import CompletionEvent, create_review_algorithm
-from ky.storage.day_plan_store import (
-    DayPlanStore, StorageError, advance_review_queue,
-    preflight_review_queue,
-)
+from ky.file_io.records import StorageError
+from ky.freeze.event_store import FreezeEventStore
+from ky.learning_state.plan_sources import read_plan_state_sources
+from ky.schedule.completion_store import CompletionStore
+from ky.schedule.queue_advance import advance_review_queue, preflight_review_queue
 from ky.storage.review_shards import ReviewQueueStateSources, ReviewShardStore
 from ky.workspace import Workspace
 
@@ -40,7 +41,11 @@ def record_loaded_event(workspace: Workspace | None, event: CompletionEvent, con
                         advance_handler=advance_review_queue,
                         queue_state: ReviewQueueStateSources | None = None,
                         freeze_sources=None):
-    """Validate then latch, append, and advance one already parsed event."""
+    """Validate then latch, append, and advance one already parsed event.
+
+    When supplied, ``freeze_sources`` holds queue items, freeze events, and the
+    ``FreezeEventStore`` that writes a newly latched event.
+    """
     if review_store is not None and event.reviews:
         try:
             preflight_review_queue(review_store, event, source_state=queue_state)
@@ -64,7 +69,7 @@ def record_loaded_event(workspace: Workspace | None, event: CompletionEvent, con
             path = getattr(exc, "path", "")
             raise RecordPipelineError(message, stage, path) from exc
     try:
-        report = DayPlanStore(store_path).write_completion_event(event)
+        report = CompletionStore(store_path).write_completion_event(event)
     except (StorageError, OSError) as exc:
         stage = "freeze_written" if freeze_written else "rejected"
         message = getattr(exc, "message", str(exc))
@@ -138,14 +143,15 @@ def latch_freeze_if_needed(workspace: Workspace, day, config) -> tuple[FreezeSta
     """
     queue = ReviewShardStore(workspace.write_target("state.review_queue"))
     queue_state = queue.read_state_sources()
-    plans = DayPlanStore(workspace.write_target("state.plans"))
-    state = plans.read_state_sources()
+    plans_root = workspace.write_target("state.plans")
+    plans = FreezeEventStore(plans_root)
+    state = read_plan_state_sources(plans_root)
     return _latch_freeze_from_sources(
         day, config, queue_state.items, state.freeze_events, plans,
     )
 
 
-def _latch_freeze_from_sources(day, config, items, freeze_events, plans: DayPlanStore):
+def _latch_freeze_from_sources(day, config, items, freeze_events, plans: FreezeEventStore):
     """Latch M27 from the M33 snapshot, so record does not reopen source files."""
     status = assess_freeze(
         day, config, items, FreezePolicy(), latched=latch_active(freeze_events),

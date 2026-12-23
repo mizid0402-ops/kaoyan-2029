@@ -12,7 +12,7 @@ from pathlib import Path
 from ky.models import KaoyanConfig, load_config
 from ky.pacing import settings_for_workspace
 from ky.schedule.budget import daily_base_minutes
-from ky.storage.route_store import RoutePlanStore
+from ky.plan_store.route import RoutePlanStore
 from ky.timetable import (
     Semester,
     LoadedSchool,

@@ -36,6 +36,18 @@
 
 ## 4. 提案格式
 
+若输入包含 `learning_context`，先读笔记原文、用户自学描述、诊断依据和已确认阶段方案。
+具体困难影响补练内容，偏好影响次序，持续疲劳影响阶段数量；未测试的内容不能当作不会。
+不要因为文字不符合报告模板而忽略它，也不要把自述当作已掌握或 FSRS 历史。
+词汇科目依据注册的 `vocabulary` 特性，以先学新词为起点，数量使用词而不是分钟；
+时间只用于检查安排放不放得下。已确认阶段数量是阶段目标，不能每天重复分配整个阶段量。
+
+提案顶层加 `learning_response`，对每条输入笔记写
+`{note_id, decision: adjust|retain|clarify, reason, evidence_quote}`，引用其原话并说明具体处理。
+有诊断自学原文时另加 `diagnostic_response`，字段为
+`{session_id, decision, reason, evidence_quote}`。保留安排也要解释，不能只写“没有参考性”。
+没有笔记或诊断时可以省略对应字段。阶段内容与数量按 M35 提案并经用户确认，路线仍走 M19。
+
 ```yaml
 schema_version: 1
 kind: route_proposal

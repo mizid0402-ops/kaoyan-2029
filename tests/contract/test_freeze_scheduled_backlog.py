@@ -331,26 +331,14 @@ class FreezeScheduledBacklogTests(unittest.TestCase):
             script = textwrap.dedent("""\
                 import dataclasses, json, sys
                 from datetime import date
-                from ky.models import load_config
-                from pathlib import Path
-                from ky.projection import build_projection
-                from ky.projection.status import status_as_of, status_to_mapping
-                from ky.workspace import load_workspace
                 from ky.schedule.state_snapshot import count_review_items_by_subject
                 from ky.storage.review_shards import ReviewShardStore
                 day = date.fromisoformat(sys.argv[1])
-                projection = Path(sys.argv[2])
-                # Each checkout builds its own projection: schema 5 (FSRS columns) is an
-                # explicit, versioned exception, so an old reader cannot read a new build.
-                build_projection(load_workspace(Path('workspace.yaml')), projection)
-                config = load_config('config.yaml')
+                # M15 (ky.projection) was removed in 1982b88; keep M12 baseline comparison.
                 items = ReviewShardStore('data/review_queue').load()
                 counts = count_review_items_by_subject(items, day)
                 result = {
                     'm12': {key: dataclasses.asdict(value) for key, value in counts.items()},
-                    'm15': status_to_mapping(status_as_of(
-                        projection, day, config,
-                    )),
                 }
                 sys.stdout.write(json.dumps(result, sort_keys=True, separators=(',', ':')))
             """)
@@ -359,10 +347,10 @@ class FreezeScheduledBacklogTests(unittest.TestCase):
                     ReviewShardStore(workspace.review_queue).write(items)
                     before = _tree_bytes(workspace.root)
                     old = _paired_command(workspace.root, before, old_root, [
-                        "-c", script, DAY.isoformat(), str(root / f"{case}-old.sqlite"),
+                        "-c", script, DAY.isoformat(),
                     ])
                     new = _paired_command(workspace.root, before, _new_checkout(), [
-                        "-c", script, DAY.isoformat(), str(root / f"{case}-new.sqlite"),
+                        "-c", script, DAY.isoformat(),
                     ])
                     self.assertEqual(old[0], new[0], case)
                     self.assertEqual(old[1], new[1], case)

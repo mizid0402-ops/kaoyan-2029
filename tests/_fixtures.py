@@ -27,9 +27,15 @@ class LegacyConfigView:
 
     def as_dataclass(self) -> Any:
         fields = dataclasses.fields(self._config)
-        legacy_fields = [
-            field for field in fields if field.name != "default_daily_minutes"
-        ]
+        # Pre-M50 baselines have no question_levels field; a disabled switch must be invisible
+        # to them, exactly like config_to_mapping omits it.
+        drop = {"default_daily_minutes"}
+        if not self._config.question_levels.enabled:
+            drop.add("question_levels")
+        # Same for the M50-A2 ``daily_run`` block while it holds its default.
+        if self._config.daily_run == type(self._config.daily_run)():
+            drop.add("daily_run")
+        legacy_fields = [field for field in fields if field.name not in drop]
         values = {
             field.name: getattr(self._config, field.name) for field in legacy_fields
         }

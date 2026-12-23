@@ -1,4 +1,4 @@
-"""Regression locks for ky.storage.day_plan_store (round-37 §5.1).
+"""Regression locks for ky.plan_store.day (round-37 §5.1).
 
 Two hard requirements from the task book:
 
@@ -19,7 +19,10 @@ from pathlib import Path
 from ky.schedule.completion import CompletionEvent, ReviewCompletion, VocabProgress
 from ky.schedule.longitudinal import DayPlan
 from ky.schedule.monthly_close import close_month
-from ky.storage.day_plan_store import DayPlanStore, StorageError, parse_day_plan
+from ky.file_io.records import StorageError
+from ky.plan_store.day import DayPlanStore, parse_day_plan
+from ky.schedule.completion_store import CompletionStore
+from ky.schedule.monthly_close_store import MonthCloseStore
 
 WEIGHTS = {"math1": 0.40, "eng1": 0.20, "cs408": 0.40}
 
@@ -120,7 +123,7 @@ class MonthCloseWriteOnceTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.store = DayPlanStore(self._tmp.name, subject_weights=WEIGHTS)
+        self.store = MonthCloseStore(self._tmp.name)
 
     def _close(self) -> "close_month":
         plans = [_valid_day_plan(date(2026, 9, 15))]
@@ -154,8 +157,8 @@ class MonthCloseWriteOnceTest(unittest.TestCase):
                                       check="past_question", outcome="correct"),),
             vocab=VocabProgress(delivered_words=("abate", "abdicate"), practiced_words=("abate",)),
         )]
-        mc = close_month(2026, 9, [_valid_day_plan(date(2026, 9, 15))], subject_weights=WEIGHTS,
-                          completions=completions)
+        mc = close_month(2026, 9, [_valid_day_plan(date(2026, 9, 15))],
+                          subject_weights=WEIGHTS, completions=completions)
         self.store.write_month_close(mc)
         reread = self.store.load_month_close(2026, 9)
         self.assertEqual(reread.actual_data_available, True)
@@ -180,7 +183,7 @@ class CompletionEventWriteOnceTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.store = DayPlanStore(self._tmp.name, subject_weights=WEIGHTS)
+        self.store = CompletionStore(self._tmp.name)
 
     def _event(self) -> CompletionEvent:
         return CompletionEvent(
@@ -310,7 +313,7 @@ class DoesNotPrescribeTest(unittest.TestCase):
     recommendation/suggestion/default/optimum, or a next-month prescription."""
 
     def test_no_prescriptive_public_names(self) -> None:
-        import ky.storage.day_plan_store as module
+        import ky.schedule.monthly_close_store as module
 
         banned_prefixes = ("recommend", "suggest", "default", "optimal", "next_month_")
         names = list(dir(module))

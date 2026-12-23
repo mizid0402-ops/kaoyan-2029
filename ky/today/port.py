@@ -14,7 +14,8 @@ from ky.availability import availability_for_workspace
 from ky.freeze import FreezePolicy, assess_freeze, latch_active
 from ky.models import ContractError, load_config, validate_items_against_config
 from ky.mastery import item_level
-from ky.planner.port import canonical_json_bytes
+from ky.file_io.canonical_json import canonical_json_bytes
+from ky.learning_context import planning_learning_context
 from ky.pacing.port import (
     cycle_for_date, load_pacing_report_state, settings_for_workspace,
 )
@@ -23,14 +24,18 @@ from ky.schedule.completion import (
     CompletionEvent, ReviewCompletion, VocabProgress,
 )
 from ky.schedule.review_clip import ReviewPolicy
-from ky.storage.day_plan_store import DayPlanStore, StorageError
+from ky.freeze.event_store import FreezeEventStore
+from ky.learning_state.plan_sources import read_plan_state_sources
 from ky.storage.review_shards import ReviewShardStore
-from ky.storage.route_store import RoutePlanStore
+from ky.plan_store.route import RoutePlanStore
 from ky.timetable import timetable_for_workspace
 from ky.today.compute import build_review_questions, calculate_preflight
 from ky.today.questions import load_review_question_sources
 from ky.today.record import advance_loaded_event, record_loaded_event, record_report_mapping
 from ky.workspace import Workspace
+from ky.review_sessions import (
+    load_session_policy, prepare_review_session, expand_session_items,
+)
 
 
 def _validate_workspace_day(workspace: object, day: object) -> tuple[Workspace, date]:
@@ -70,18 +75,35 @@ def today_view_hash(view: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
 
 
-def load_today(workspace: Workspace, day: date) -> Mapping[str, Any]:
+def load_today(workspace: Workspace, day: date) -> dict[str, Any]:
     """Assemble the registered workspace's current day view (M33 §3)."""
     view, _config, _sources = _load_today_context(workspace, day)
     return view
 
 
-def load_queue_view(workspace: Workspace, day: date) -> Mapping[str, Any]:
-    """Assemble M9 queue buckets and summaries without loading question sources."""
+def load_queue_view(workspace: Workspace, day: date, *,
+                    include_questions: bool = False) -> Mapping[str, Any]:
+    """Assemble M9 buckets, optionally attaching M31 questions to selected items."""
     workspace, day = _validate_workspace_day(workspace, day)
-    sources = _read_today_sources(workspace, day, include_question_bank=False)
+    if type(include_questions) is not bool:
+        raise ContractError("expected boolean", "include_questions")
+    sources = _read_today_sources(workspace, day, include_question_bank=include_questions)
     budget, preflight, clip = _calculate_today_content(workspace, day, sources)
-    return _assemble_queue_view(day, sources, budget, preflight, clip)
+    view = _assemble_queue_view(day, sources, budget, preflight, clip)
+    if include_questions:
+        chosen = (expand_session_items(sources["session"], clip.selected, sources["items"])
+                  if sources.get("session") is not None else clip.selected)
+        check_sources = _read_today_question_sources(
+            workspace, chosen, sources["plan_state"].completions, sources,
+        )
+        reviews = build_review_questions(
+            workspace, chosen, sources["bank_path"], sources["bank"],
+            sources["plan_state"].completions, check_sources,
+        )
+        by_id = {review["review_id"]: review for review in reviews}
+        for item in view["selected"]:
+            item["review"] = by_id[item["review_id"]]
+    return view
 
 
 def _load_today_context(workspace: Workspace, day: date):
@@ -89,9 +111,10 @@ def _load_today_context(workspace: Workspace, day: date):
     workspace, day = _validate_workspace_day(workspace, day)
     sources = _read_today_sources(workspace, day)
     budget, preflight, clip = _calculate_today_content(workspace, day, sources)
-    selected = clip.selected
+    selected = (expand_session_items(sources["session"], clip.selected, sources["items"])
+                if sources.get("session") is not None else clip.selected)
     check_sources = _read_today_question_sources(
-        workspace, selected, sources["plan_state"].completions,
+        workspace, selected, sources["plan_state"].completions, sources,
     )
     reviews = build_review_questions(
         workspace, selected, sources["bank_path"], sources["bank"],
@@ -111,8 +134,9 @@ def _read_today_sources(workspace: Workspace, day: date, *,
     queue_state = queue_store.read_state_sources()
     items = queue_state.items
     validate_items_against_config(config, items)
-    plans = DayPlanStore(workspace.write_target("state.plans"))
-    plan_state = plans.read_state_sources()
+    plans_root = workspace.write_target("state.plans")
+    plans = FreezeEventStore(plans_root)
+    plan_state = read_plan_state_sources(plans_root)
     route = (RoutePlanStore(workspace.write_target("state.routes")).current()
              if workspace.routes is not None else None)
     availability = availability_for_workspace(workspace)
@@ -127,12 +151,16 @@ def _read_today_sources(workspace: Workspace, day: date, *,
     if bank_path is not None and include_question_bank:
         from ky.question_bank import load_question_bank
         bank = load_question_bank(bank_path)
+    policy = load_session_policy(workspace)
+    extra = {}
+    if policy is not None and policy["enabled"]:
+        extra = {"learning": planning_learning_context(workspace, day)}
     return {
         "config": config, "queue_state": queue_state, "items": items,
         "plan_state": plan_state, "plans": plans, "route": route,
         "availability": availability,
         "timetable": timetable, "pacing": pacing, "pacing_reports": pacing_reports,
-        "bank_path": bank_path, "bank": bank,
+        "bank_path": bank_path, "bank": bank, "session_policy": policy, **extra,
     }
 
 
@@ -141,9 +169,16 @@ def _read_pacing_reports(pacing, day: date, plans_path):
     return {"missing": missing, "reports": reports}
 
 
-def _read_today_question_sources(workspace, items, completions):
-    """Load only the selected M31 references, once, after preflight chooses items."""
-    return load_review_question_sources(workspace, items, completions)
+def _read_today_question_sources(workspace, items, completions, sources):
+    """Load only the selected M31 references, once, after preflight chooses items.
+
+    ``sources`` carries the config (``question_levels`` switch) and the plan store (resume
+    resets) that M50 round counting needs; neither is read again here when the switch is off.
+    """
+    return load_review_question_sources(
+        workspace, items, completions,
+        config=sources["config"], plan_store=sources["plans"],
+    )
 
 
 def _calculate_today_content(workspace: Workspace, day: date, sources: dict[str, Any]):
@@ -157,8 +192,16 @@ def _calculate_today_content(workspace: Workspace, day: date, sources: dict[str,
         day, config, sources["items"], FreezePolicy(),
         latched=latch_active(sources["plan_state"].freeze_events),
     )
+    items = sources["items"]
+    session = None
+    if sources["session_policy"] is not None and sources["session_policy"]["enabled"]:
+        items, budget, session = prepare_review_session(
+            workspace, items, day, budget, config, learning=sources.get("learning") or {"notes": []},
+            policy=sources["session_policy"],
+        )
+    sources["session"] = session
     selected, _, preflight = calculate_preflight(
-        config, sources["items"], day, {}, ReviewPolicy(), freeze, budget,
+        config, items, day, {}, ReviewPolicy(), freeze, budget, session=session,
     )
     return budget, preflight, selected
 
@@ -177,8 +220,17 @@ def _assemble_queue_view(day, sources, budget, preflight, clip):
             ("unreachable", clip.unreachable),
         )
     }
-    selected = [_queue_item_mapping(item, day, names, passed) for item in clip.selected]
     backlog_items = clip.deferred + clip.unschedulable + clip.unreachable
+    chosen = clip.selected
+    if sources.get("session") is not None:
+        chosen = expand_session_items(sources["session"], chosen, sources["items"])
+        backlog_items = expand_session_items(sources["session"], backlog_items, sources["items"])
+        pending_ids = {key for group in preflight["review_session"]["groups"]
+                       for key in group["pending_review_ids"]}
+        present = {item.review_id for item in backlog_items}
+        backlog_items += tuple(item for item in sources["items"]
+                               if item.review_id in pending_ids - present)
+    selected = [_queue_item_mapping(item, day, names, passed) for item in chosen]
     details = [_queue_item_mapping(item, day, names, passed) for item in backlog_items]
     by_subject = _queue_subject_totals(backlog_items)
     ahead = [item for item in sources["items"]
@@ -204,13 +256,17 @@ def _assemble_queue_view(day, sources, budget, preflight, clip):
         "backlog": {
             "count": len(backlog_items),
             "minutes": sum(item.estimated_minutes for item in backlog_items),
-            "by_subject": by_subject, "details": details[:20],
-            "remaining_count": max(0, len(details) - 20),
+            "by_subject": by_subject,
+            "details": details if sources.get("session") is not None else details[:20],
+            "remaining_count": (0 if sources.get("session") is not None
+                                else max(0, len(details) - 20)),
         },
         "ahead": {
             "count": len(ahead),
             "due_dates": sorted({item.due_date.isoformat() for item in ahead})[:3],
         },
+        **({"review_session": preflight["review_session"]}
+           if "review_session" in preflight else {}),
     }
 
 
@@ -370,8 +426,7 @@ def record_day(workspace: Workspace, day: date, outcomes: Mapping[str, str], *,
 def advance_recorded_day(workspace: Workspace, day: date) -> Mapping[str, Any]:
     """Replay one saved completion event through M13, idempotently (M33 §4.1)."""
     workspace, day = _validate_workspace_day(workspace, day)
-    store = DayPlanStore(workspace.write_target("state.plans"))
-    plan_state = store.read_state_sources()
+    plan_state = read_plan_state_sources(workspace.write_target("state.plans"))
     event = next((item for item in plan_state.completions if item.day == day), None)
     if event is None:
         raise ContractError("没有这一天的完成事件", f"day.{day.isoformat()}")

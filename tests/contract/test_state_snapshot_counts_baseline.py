@@ -13,6 +13,7 @@ from tests._baseline_harness import (
     compare_runs,
     fixed_source,
     load_isolated,
+    legacy_storage_imports,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,7 +58,8 @@ class StateSnapshotCountsBaselineTests(unittest.TestCase):
             for index, (state, due) in enumerate(cases)
         )
 
-        module = load_isolated(source, "state_snapshot")
+        with legacy_storage_imports(ROOT, "day_plan_store"):
+            module = load_isolated(source, "state_snapshot")
 
         def old_run():
             old = module.build_snapshot(config, items, today=today, tree_paths={})

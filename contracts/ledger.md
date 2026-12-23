@@ -17,6 +17,7 @@
 | `load_ledger(path, *, subject_ids=None) -> tuple[Material, ...]` | 读 UTF-8 YAML 文件并按 §2–§7 校验 |
 | `validate_ledger(raw, *, source="<ledger>", subject_ids=None)` | 校验已解析的整份台账 |
 | `validate_material(raw, *, source="<material>", subject_ids=None) -> Material` | 校验一条资料 |
+| `append_material(path, entry, *, subject_ids=None) -> Material` | 追加一条资料：校验新条目、查重、原子替换、重读整份台账（§3.1） |
 | `structurable_materials(ms)`、`evidence_capable_materials(ms)` | 按 §8 过滤，保持台账顺序 |
 | `integrity_report(ms, *, root=None) -> tuple[(resource_id, bool), ...]` | 逐条 `verify_bytes(root)` |
 | `ledger_summary(ms) -> dict` | §8.2 的机器可读概览 |
@@ -71,6 +72,10 @@
   发现或加载注册表失败时抛 `ContractError`（不是 `LedgerError`），原样传给调用方。
 
 `load_ledger` / `validate_ledger` 只确定一次允许集合，再传给每一条资料。
+
+`append_material` 的 `subject_ids` 只约束**新追加的条目**；追加前查重与写后重读整份文档时，允许集合
+取 `subject_ids ∪ {general}`（未给 `subject_ids` 时用上面的默认集合）。这样台账里已有的
+`subjects: ["general"]` 分类条目不会阻止追加，而新条目仍必须落在调用方给的科目里。失败时恢复原字节。
 
 ## 4. 两条独立的轴
 

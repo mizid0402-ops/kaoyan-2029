@@ -48,3 +48,15 @@ read from M13 completion events and supplied to the reader by callers.
 The reader is read-only: it must not create, update, or delete tables or rows in the vocabulary
 database. Replacement is supported by copying a compatible database elsewhere, changing only
 `reference.vocabulary_db` in the registry, and passing the newly required path to the reader.
+
+## Ordered word families
+
+`ordered_word_groups(db: Path, *, limit: int, excluded_words: Collection[str])` returns a
+tuple of `WordCandidate(word, rank, family_forms)` up to the positive `limit`. It continues
+list order when `source_entries` is present, including listed forms unused in the corpus;
+otherwise it uses corpus family frequency, year count and word order, with `rank=None`.
+It filters stopwords and directions, returns one representative per family, and maps caller
+exclusions (case-insensitively) from any form to its family before selecting. The tuple of
+family forms is in corpus frequency order, or just the representative for a list-only word.
+The database is read-only (`mode=ro`); input or query errors raise `VocabChannelError`.
+This port does not change `preview_batch`.

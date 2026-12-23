@@ -19,20 +19,20 @@ import yaml
 from ky.models import ContractError, load_yaml_text, validate_config
 from ky.availability import availability_source_for_workspace
 from ky.timetable import timetable_for_workspace
-from ky.storage.route_store import RoutePlanStore
+from ky.plan_store.route import RoutePlanStore
 from ky.pacing.port import (
     build_report, cycle_for_date, load_settings_source, missing_report_cycles,
-    report_to_mapping,
+    pacing_status_result, report_to_mapping,
 )
 from ky.pacing.storage import (
     read_report, read_report_with_digest, report_path, write_report_once,
 )
 from ky.schedule.completion import CompletionError
-from ky.storage.day_plan_store import DayPlanStore, StorageError
+from ky.file_io.records import StorageError
+from ky.learning_state.plan_sources import read_plan_state_sources
 from ky.storage.review_shards import ReviewShardStore
 from ky.workspace import load_workspace
 from ky.schedule.budget import resolve_day_budget
-from ky.today.compute import pacing_status_result
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -117,7 +117,7 @@ def _load_config_source(args: argparse.Namespace, workspace) -> tuple[Any, Path,
 
 def _load_state(workspace, sources: dict[str, str]) -> dict[str, Any]:
     """Read every learning-state source once and record each digest (sol round 242 A3/A4)."""
-    plans_state = DayPlanStore(workspace.plans).read_state_sources()
+    plans_state = read_plan_state_sources(workspace.plans)
     queue_state = ReviewShardStore(workspace.review_queue).read_state_sources()
     _add_store_sources(sources, workspace, workspace.plans, plans_state.sources)
     _add_store_sources(sources, workspace, workspace.review_queue, queue_state.sources)

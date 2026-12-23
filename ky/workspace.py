@@ -1,7 +1,9 @@
 """M0 workspace registry loader (``contracts/workspace.md`` §2.6 and §4).
 
-Public interfaces are :func:`load_workspace`, :func:`find_workspace`,
-:class:`Workspace`, :class:`SubjectProfile`, :meth:`Workspace.require`, and
+Public interfaces are :func:`load_workspace`, :func:`workspace_from_bytes`, :func:`find_workspace`,
+:class:`Workspace`, :class:`SubjectProfile` (including aliases), :class:`CardSource`,
+:class:`ConceptCardSource`,
+:meth:`Workspace.require`, and
 :meth:`Workspace.write_target`. Registered inputs are checked for existence
 and containment lazily by :meth:`Workspace.require`; writers use
 :meth:`Workspace.write_target` for registered write destinations.
@@ -12,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Mapping
@@ -37,17 +39,34 @@ _ROOT_KEYS = frozenset(
 )
 _REFERENCE_KEYS = frozenset(
     {"knowledge_trees", "syllabus_versions", "exam_indexes", "paper_shapes",
-     "timetable_schools", "topic_weights", "weight_batches", "vocabulary_db", "ledger"}
+     "timetable_schools", "topic_weights", "weight_batches", "vocabulary_db", "ledger",
+     "module_catalog", "lesson_block_library", "card_sources"}
 )
 _SUPPLEMENTARY_KEYS = frozenset({"kind", "subject", "description", "files"})
 _MATERIALS_KEYS = frozenset({"raw_root"})
-_SETTINGS_KEYS = frozenset({"exam_config", "pacing"})
-_STATE_KEYS = frozenset(
-    {"review_queue", "plans", "availability", "routes", "timetable", "question_bank"}
+# The ``daily_*`` / ``site_*`` / ``question_*`` keys are M47's external scripts
+# (contracts/daily_run.md); ``question_ai_command`` is the M50-A2 question-supply step;
+# ``notify_script`` is the M52 run-notice script (contracts/run_notify.md).
+_SETTINGS_KEYS = frozenset(
+    {"exam_config", "pacing", "daily_ai_command", "question_ai_command", "site_pull_script",
+     "site_release_script", "notify_script", "lesson_figure_command", "preferences",
+     "ai_draft_profiles"}
 )
-_VIEW_ROLES = {"cross_year_tree": frozenset({"tree", "agreement"})}
+_STATE_KEYS = frozenset(
+    {"review_queue", "plans", "availability", "routes", "timetable", "question_bank",
+     "learning_notes", "diagnostics", "daily_learning_content", "initial_stage",
+     "vocabulary_review", "stage_outlines", "timetable_changes", "site_releases",
+     "slider_plans", "lesson_figures", "stage_lesson_layouts", "content_sequences",
+     "unit_landings", "learner_profile", "stage_calendar", "daily_lessons", "daily_reviews",
+     "card_batches"}
+)
+_VIEW_ROLES = {
+    "cross_year_tree": (frozenset({"tree", "agreement"}), frozenset()),
+    "textbook_tree": (frozenset({"tree"}), frozenset({"mapping"})),
+}
 _TREE_GRAMMARS = frozenset({"numbered_chapters", "named_chapters", "flat"})
 _SUBJECT_FEATURES = frozenset({"vocabulary", "weighted_mastery"})
+_QUESTION_SOURCES = frozenset({"full_exam", "partial_recall", "textbook_only"})
 _SYLLABUS_VERSION_RE = re.compile(r"^[0-9]{4}$")
 _SUBJECT_RE = re.compile(r"^[a-z][a-z0-9]*$")
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -68,12 +87,29 @@ class SubjectProfile:
     tree_grammar: str | None
     domain_segment: bool
     features: tuple[str, ...]
+    study_mode: str = "lesson"
+    cards: str | None = None
+    lesson_blocks: tuple[str, ...] | None = None
+    question_source: str = "full_exam"
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class SyllabusVersions:
     versions: Mapping[str, Path]
     mappings: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class CardSource:
+    path: Path
+    resource_prefix: str
+    source_tier: str
+    legacy_delivery: bool
+
+@dataclass(frozen=True)
+class ConceptCardSource:
+    path: Path
 
 
 @dataclass(frozen=True)
@@ -88,9 +124,9 @@ class Workspace:
     exam_indexes: Mapping[str, tuple[Path, ...]]
     paper_shapes: Mapping[str, Path]
     timetable_schools: Mapping[str, Path]
-    topic_weights: Path
+    topic_weights: Path | None
     weight_batches: Path | None
-    vocabulary_db: Path
+    vocabulary_db: Path | None
     ledger: Path
     supplementary: Mapping[str, SupplementaryView]
     raw_root: Path
@@ -106,6 +142,36 @@ class Workspace:
     staging: Path
     projection: Path
     local_sha256: str | None
+    learning_notes: Path | None = None
+    diagnostics: Path | None = None
+    daily_learning_content: Path | None = None
+    initial_stage: Path | None = None
+    module_catalog: Path | None = None
+    vocabulary_review: Path | None = None
+    stage_outlines: Path | None = None
+    timetable_changes: Path | None = None
+    site_releases: Path | None = None
+    slider_plans: Path | None = None
+    lesson_figures: Path | None = None
+    daily_ai_command: Path | None = None
+    site_pull_script: Path | None = None
+    site_release_script: Path | None = None
+    question_ai_command: Path | None = None
+    lesson_figure_command: Path | None = None
+    notify_script: Path | None = None
+    lesson_block_library: Path | None = None
+    stage_lesson_layouts: Path | None = None
+    card_sources: Mapping[str, Mapping[str, CardSource | ConceptCardSource]] = field(
+        default_factory=dict)
+    preferences: Path | None = None
+    content_sequences: Path | None = None
+    unit_landings: Path | None = None
+    stage_calendar: Path | None = None
+    daily_lessons: Path | None = None
+    daily_reviews: Path | None = None
+    ai_draft_profiles: Path | None = None
+    card_batches: Path | None = None
+    learner_profile: Path | None = None
 
     def effective_version(self, subject: str) -> str | None:
         """Return the registered version matching the subject's effective tree."""
@@ -120,17 +186,43 @@ class Workspace:
 
     def _single_paths(self) -> dict[str, Path]:
         result = {
-            "reference.topic_weights": self.topic_weights,
-            "reference.vocabulary_db": self.vocabulary_db,
             "reference.ledger": self.ledger,
             "materials.raw_root": self.raw_root,
         }
+        if self.topic_weights is not None:
+            result["reference.topic_weights"] = self.topic_weights
+        if self.vocabulary_db is not None:
+            result["reference.vocabulary_db"] = self.vocabulary_db
         if self.weight_batches is not None:
             result["reference.weight_batches"] = self.weight_batches
         if self.exam_config is not None:
             result["settings.exam_config"] = self.exam_config
+        if self.module_catalog is not None:
+            result["reference.module_catalog"] = self.module_catalog
+        if self.lesson_block_library is not None:
+            result["reference.lesson_block_library"] = self.lesson_block_library
         if self.pacing is not None:
             result["settings.pacing"] = self.pacing
+        if self.preferences is not None:
+            result["settings.preferences"] = self.preferences
+        if self.ai_draft_profiles is not None:
+            result["settings.ai_draft_profiles"] = self.ai_draft_profiles
+        if self.daily_ai_command is not None:
+            result["settings.daily_ai_command"] = self.daily_ai_command
+        if self.question_ai_command is not None:
+            result["settings.question_ai_command"] = self.question_ai_command
+        if self.lesson_figure_command is not None:
+            result["settings.lesson_figure_command"] = self.lesson_figure_command
+        if self.notify_script is not None:
+            result["settings.notify_script"] = self.notify_script
+        if self.site_pull_script is not None:
+            result["settings.site_pull_script"] = self.site_pull_script
+        if self.site_release_script is not None:
+            result["settings.site_release_script"] = self.site_release_script
+        # ``state.site_releases`` is the one state.* read target (spec section 2.1): M45
+        # prepare only reads published packages, so it is require()-able like a reference.
+        if self.site_releases is not None:
+            result["state.site_releases"] = self.site_releases
         # state.*, staging and projection are write targets (spec section 4): their writers
         # create them, so they are deliberately not require()-able.
         result.update(
@@ -159,6 +251,11 @@ class Workspace:
             }
         )
         result.update({f"products.{key}": value for key, value in self.products.items()})
+        result.update({
+            f"reference.card_sources.{subject}.{format_id}.path": source.path
+            for subject, formats in self.card_sources.items()
+            for format_id, source in formats.items()
+        })
         result.update(
             {
                 f"supplementary.{name}.files.{role}": value
@@ -196,6 +293,7 @@ class Workspace:
             raise ContractError("not registered", key)
         is_dir = key == "materials.raw_root"
         is_dir = is_dir or key.startswith("products.")
+        is_dir = is_dir or key == "state.site_releases"
         return self._check_required_path(key, path, is_dir=is_dir)
 
     def write_target(self, key: str) -> Path:
@@ -211,6 +309,23 @@ class Workspace:
             "state.routes": self.routes,
             "state.timetable": self.timetable,
             "state.question_bank": self.question_bank,
+            "state.learning_notes": self.learning_notes,
+            "state.diagnostics": self.diagnostics,
+            "state.daily_learning_content": self.daily_learning_content,
+            "state.initial_stage": self.initial_stage,
+            "state.vocabulary_review": self.vocabulary_review,
+            "state.stage_outlines": self.stage_outlines,
+            "state.timetable_changes": self.timetable_changes,
+            "state.slider_plans": self.slider_plans,
+            "state.content_sequences": self.content_sequences,
+            "state.stage_calendar": self.stage_calendar,
+            "state.daily_lessons": self.daily_lessons,
+            "state.daily_reviews": self.daily_reviews,
+            "state.card_batches": self.card_batches,
+            "state.stage_lesson_layouts": self.stage_lesson_layouts,
+            "state.lesson_figures": self.lesson_figures,
+            "state.unit_landings": self.unit_landings,
+            "state.learner_profile": self.learner_profile,
             "staging": self.staging,
             "projection": self.projection,
         }
@@ -219,6 +334,13 @@ class Workspace:
             raise ContractError("not registered", key)
         directory_keys = {
             "state.review_queue", "state.plans", "state.routes", "state.question_bank",
+            "state.learning_notes", "state.diagnostics", "state.daily_learning_content",
+            "state.initial_stage", "state.vocabulary_review", "state.stage_outlines",
+            "state.timetable_changes", "state.slider_plans", "state.lesson_figures",
+            "state.stage_lesson_layouts", "state.content_sequences", "state.unit_landings",
+            "state.learner_profile",
+            "state.stage_calendar", "state.daily_lessons", "state.daily_reviews",
+            "state.card_batches",
             "staging",
         }
         file_keys = {"state.availability", "state.timetable", "projection"}
@@ -480,7 +602,8 @@ def _parse_subjects(
         profile = _mapping(raw_profile, field)
         _reject_unknown_keys(
             profile,
-            frozenset({"name", "tree_grammar", "domain_segment", "features"}),
+            frozenset({"name", "tree_grammar", "domain_segment", "features",
+                       "study_mode", "cards", "lesson_blocks", "question_source", "aliases"}),
             field,
         )
         name = _string(_required(profile, "name", field), f"{field}.name")
@@ -503,10 +626,70 @@ def _parse_subjects(
             if feature in features:
                 raise ContractError("duplicate subject feature", f"{field}.features[{index}]")
             features.append(feature)
+        study_mode, cards = _parse_study_mode(profile, features, field)
+        lesson_blocks = (_parse_lesson_blocks(profile["lesson_blocks"], f"{field}.lesson_blocks")
+                         if "lesson_blocks" in profile else None)
+        question_source = _string(
+            profile.get("question_source", "full_exam"), f"{field}.question_source", nonempty=False,
+        )
+        if question_source not in _QUESTION_SOURCES:
+            raise ContractError("unknown question source", f"{field}.question_source")
         subjects.append(subject)
-        profiles[subject] = SubjectProfile(name, grammar, domain_segment, tuple(features))
+        profiles[subject] = SubjectProfile(
+            name, grammar, domain_segment, tuple(features), study_mode, cards, lesson_blocks,
+            question_source=question_source,
+            aliases=_parse_aliases(profile.get("aliases", []), f"{field}.aliases"),
+        )
     subject_tuple = tuple(subjects)
     return subject_tuple, profiles, set(subject_tuple)
+
+
+def _parse_aliases(value: object, field: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise ContractError("expected a list", field)
+    aliases = []
+    for index, item in enumerate(value):
+        path = f"{field}[{index}]"
+        alias = _string(item, path)
+        if not alias.strip():
+            raise ContractError("expected a non-empty string", path)
+        aliases.append(alias)
+    return tuple(aliases)
+
+
+def _parse_lesson_blocks(value: object, field: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise ContractError("expected a non-empty list", field)
+    identifiers: list[str] = []
+    for index, item in enumerate(value):
+        path = f"{field}[{index}]"
+        identifier = _string(item, path)
+        if not identifier.strip():
+            raise ContractError("expected a non-empty string", path)
+        if identifier in identifiers:
+            raise ContractError("duplicate lesson block", path)
+        identifiers.append(identifier)
+    return tuple(identifiers)
+
+
+def _parse_study_mode(
+    profile: Mapping[str, object], features: list[str], field: str,
+) -> tuple[str, str | None]:
+    study_mode = profile.get("study_mode", "lesson")
+    if study_mode == "lesson":
+        if "cards" in profile:
+            raise ContractError("cards require study_mode: cards", f"{field}.cards")
+        return "lesson", None
+    if study_mode != "cards":
+        raise ContractError("unknown study mode", f"{field}.study_mode")
+    cards = _required(profile, "cards", field)
+    if cards == "concept":
+        raise ContractError("card kind not implemented yet", f"{field}.cards")
+    if cards != "vocabulary":
+        raise ContractError("unknown card kind", f"{field}.cards")
+    if "vocabulary" not in features:
+        raise ContractError("vocabulary cards require vocabulary feature", f"{field}.cards")
+    return "cards", "vocabulary"
 
 
 def _parse_knowledge_trees(
@@ -574,28 +757,19 @@ def _parse_paper_shapes(
 
 
 def _parse_reference_paths(
-    reference: Mapping[str, object], root: Path
+    reference: Mapping[str, object], root: Path, features: set[str]
 ) -> dict[str, Path | None]:
-    paths: dict[str, Path | None] = {
-        "topic_weights": _registered_path(
-            _required(reference, "topic_weights", "reference"),
-            "reference.topic_weights",
-            root,
-        ),
-        "weight_batches": (
-            _registered_path(reference["weight_batches"], "reference.weight_batches", root)
-            if "weight_batches" in reference
-            else None
-        ),
-        "vocabulary_db": _registered_path(
-            _required(reference, "vocabulary_db", "reference"),
-            "reference.vocabulary_db",
-            root,
-        ),
-        "ledger": _registered_path(
-            _required(reference, "ledger", "reference"), "reference.ledger", root
-        ),
-    }
+    paths: dict[str, Path | None] = {}
+    for key, required in (
+        ("topic_weights", "weighted_mastery" in features),
+        ("weight_batches", False),
+        ("vocabulary_db", "vocabulary" in features),
+        ("ledger", True),
+    ):
+        paths[key] = (
+            _registered_path(_required(reference, key, "reference"), f"reference.{key}", root)
+            if required or key in reference else None
+        )
     return paths
 
 
@@ -609,6 +783,64 @@ def _parse_timetable_schools(
         _name(school_id, field)
         schools[school_id] = _registered_path(value, field, root)
     return MappingProxyType(schools)
+
+
+def _parse_vocabulary_source(value: object, field: str, root: Path) -> CardSource:
+    row = _mapping(value, field)
+    _reject_unknown_keys(row, frozenset({"path", "resource_prefix", "source_tier",
+                                         "legacy_delivery"}), field)
+    prefix = _string(_required(row, "resource_prefix", field), f"{field}.resource_prefix")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", prefix):
+        raise ContractError("invalid resource prefix", f"{field}.resource_prefix")
+    legacy = row.get("legacy_delivery", False)
+    if type(legacy) is not bool:
+        raise ContractError("expected a boolean", f"{field}.legacy_delivery")
+    tier = _string(_required(row, "source_tier", field), f"{field}.source_tier")
+    if not tier.strip():
+        raise ContractError("expected a non-empty string", f"{field}.source_tier")
+    return CardSource(
+        path=_registered_path(_required(row, "path", field), f"{field}.path", root),
+        resource_prefix=prefix,
+        source_tier=tier,
+        legacy_delivery=legacy,
+    )
+
+
+def _parse_card_sources(
+    value: object, profiles: Mapping[str, SubjectProfile], root: Path,
+) -> Mapping[str, Mapping[str, CardSource | ConceptCardSource]]:
+    field = "reference.card_sources"
+    sources: dict[str, Mapping[str, CardSource | ConceptCardSource]] = {}
+    prefixes: set[str] = set()
+    has_legacy = False
+    for subject, formats in _mapping(value, field).items():
+        label = f"{field}.{subject}"
+        if subject not in profiles:
+            raise ContractError("expected a registered subject", label)
+        by_format: dict[str, CardSource | ConceptCardSource] = {}
+        for format_id, row in _mapping(formats, label).items():
+            path = f"{label}.{format_id}"
+            # P4c1-1: concept sources do not depend on a subject feature or lesson layout.
+            if format_id == "concept_v1":
+                fields = _mapping(row, path)
+                _reject_unknown_keys(fields, frozenset({"path"}), path)
+                registered = _registered_path(_required(fields, "path", path), f"{path}.path", root)
+                by_format[format_id] = ConceptCardSource(registered)
+                continue
+            if format_id != "vocabulary_v1":
+                raise ContractError("unsupported card source format", path)
+            if "vocabulary" not in profiles[subject].features:
+                raise ContractError("expected a registered vocabulary subject", label)
+            source = _parse_vocabulary_source(row, path, root)
+            if source.resource_prefix in prefixes:
+                raise ContractError("duplicate resource prefix", f"{path}.resource_prefix")
+            if source.legacy_delivery and has_legacy:
+                raise ContractError("legacy delivery already assigned", f"{path}.legacy_delivery")
+            prefixes.add(source.resource_prefix)
+            has_legacy = has_legacy or source.legacy_delivery
+            by_format[format_id] = source
+        sources[subject] = MappingProxyType(by_format)
+    return MappingProxyType(sources)
 
 
 def _parse_reference(
@@ -625,13 +857,24 @@ def _parse_reference(
     )
     exam_indexes = _parse_exam_indexes(reference, subject_set, root)
     paper_shapes = _parse_paper_shapes(reference, subject_set, root)
-    paths = _parse_reference_paths(reference, root)
+    features = {feature for profile in profiles.values() for feature in profile.features}
+    paths = _parse_reference_paths(reference, root, features)
     return {
         "knowledge_trees": knowledge_trees,
         "syllabus_versions": syllabus_versions,
         "exam_indexes": exam_indexes,
         "paper_shapes": paper_shapes,
+        "card_sources": _parse_card_sources(reference.get("card_sources", {}), profiles, root),
         "timetable_schools": _parse_timetable_schools(reference, root),
+        "module_catalog": (
+            _registered_path(reference["module_catalog"], "reference.module_catalog", root)
+            if "module_catalog" in reference else None
+        ),
+        "lesson_block_library": (
+            _registered_path(reference["lesson_block_library"],
+                             "reference.lesson_block_library", root)
+            if "lesson_block_library" in reference else None
+        ),
         **paths,
     }
 
@@ -655,8 +898,9 @@ def _parse_supplementary(
         description = _string(_required(view, "description", field), f"{field}.description")
         files_field = f"{field}.files"
         files_raw = _mapping(_required(view, "files", field), files_field)
-        _reject_unknown_keys(files_raw, _VIEW_ROLES[kind], files_field)
-        missing_role = _VIEW_ROLES[kind] - set(files_raw)
+        required_roles, optional_roles = _VIEW_ROLES[kind]
+        _reject_unknown_keys(files_raw, required_roles | optional_roles, files_field)
+        missing_role = required_roles - set(files_raw)
         if missing_role:
             role = sorted(missing_role)[0]
             raise ContractError("required role is missing", f"{files_field}.{role}")
@@ -688,7 +932,7 @@ def _parse_settings(doc: Mapping[str, object], root: Path) -> dict[str, Path | N
     return {
         key: (_registered_path(settings[key], f"settings.{key}", root)
               if key in settings else None)
-        for key in ("exam_config", "pacing")
+        for key in sorted(_SETTINGS_KEYS)
     }
 
 
@@ -719,6 +963,78 @@ def _parse_state(doc: Mapping[str, object], root: Path) -> dict[str, Path | None
             _registered_path(state["question_bank"], "state.question_bank", root)
             if "question_bank" in state
             else None
+        ),
+        "learning_notes": (
+            _registered_path(state["learning_notes"], "state.learning_notes", root)
+            if "learning_notes" in state else None
+        ),
+        "diagnostics": (
+            _registered_path(state["diagnostics"], "state.diagnostics", root)
+            if "diagnostics" in state else None
+        ),
+        "daily_learning_content": (
+            _registered_path(state["daily_learning_content"], "state.daily_learning_content", root)
+            if "daily_learning_content" in state else None
+        ),
+        "initial_stage": (
+            _registered_path(state["initial_stage"], "state.initial_stage", root)
+            if "initial_stage" in state else None
+        ),
+        "vocabulary_review": (
+            _registered_path(state["vocabulary_review"], "state.vocabulary_review", root)
+            if "vocabulary_review" in state else None
+        ),
+        "stage_outlines": (
+            _registered_path(state["stage_outlines"], "state.stage_outlines", root)
+            if "stage_outlines" in state else None
+        ),
+        "timetable_changes": (
+            _registered_path(state["timetable_changes"], "state.timetable_changes", root)
+            if "timetable_changes" in state else None
+        ),
+        "site_releases": (
+            _registered_path(state["site_releases"], "state.site_releases", root)
+            if "site_releases" in state else None
+        ),
+        "slider_plans": (
+            _registered_path(state["slider_plans"], "state.slider_plans", root)
+            if "slider_plans" in state else None
+        ),
+        "content_sequences": (
+            _registered_path(state["content_sequences"], "state.content_sequences", root)
+            if "content_sequences" in state else None
+        ),
+        "stage_calendar": (
+            _registered_path(state["stage_calendar"], "state.stage_calendar", root)
+            if "stage_calendar" in state else None
+        ),
+        "daily_lessons": (
+            _registered_path(state["daily_lessons"], "state.daily_lessons", root)
+            if "daily_lessons" in state else None
+        ),
+        "daily_reviews": (
+            _registered_path(state["daily_reviews"], "state.daily_reviews", root)
+            if "daily_reviews" in state else None
+        ),
+        "card_batches": (
+            _registered_path(state["card_batches"], "state.card_batches", root)
+            if "card_batches" in state else None
+        ),
+        "stage_lesson_layouts": (
+            _registered_path(state["stage_lesson_layouts"], "state.stage_lesson_layouts", root)
+            if "stage_lesson_layouts" in state else None
+        ),
+        "lesson_figures": (
+            _registered_path(state["lesson_figures"], "state.lesson_figures", root)
+            if "lesson_figures" in state else None
+        ),
+        "unit_landings": (
+            _registered_path(state["unit_landings"], "state.unit_landings", root)
+            if "unit_landings" in state else None
+        ),
+        "learner_profile": (
+            _registered_path(state["learner_profile"], "state.learner_profile", root)
+            if "learner_profile" in state else None
         ),
     }
 
@@ -801,8 +1117,15 @@ def _parse_local_document(
     result: dict[str, object] = {}
     for section, allowed in (
         ("reference", frozenset({"timetable_schools"})),
-        ("settings", frozenset({"exam_config", "pacing"})),
-        ("state", frozenset({"availability", "timetable", "question_bank"})),
+        ("settings", _SETTINGS_KEYS),
+        ("state", frozenset({"availability", "timetable", "question_bank",
+                             "learning_notes", "diagnostics", "daily_learning_content",
+                             "initial_stage", "vocabulary_review", "stage_outlines",
+                             "timetable_changes", "site_releases", "slider_plans",
+                             "lesson_figures", "stage_lesson_layouts", "content_sequences",
+                             "unit_landings", "learner_profile", "stage_calendar",
+                             "daily_lessons", "daily_reviews",
+                             "card_batches"})),
     ):
         if section not in doc:
             continue
@@ -863,18 +1186,47 @@ def _workspace_from_parts(
         topic_weights=parts["topic_weights"],
         weight_batches=parts["weight_batches"],
         vocabulary_db=parts["vocabulary_db"],
+        card_sources=parts["card_sources"],
         ledger=parts["ledger"],
         supplementary=parts["supplementary"],
         raw_root=parts["raw_root"],
         products=parts["products"],
         exam_config=parts["exam_config"],
         pacing=parts["pacing"],
+        preferences=parts["preferences"],
+        ai_draft_profiles=parts["ai_draft_profiles"],
         review_queue=parts["review_queue"],
         plans=parts["plans"],
         availability=parts["availability"],
         routes=parts["routes"],
         timetable=parts["timetable"],
         question_bank=parts["question_bank"],
+        learning_notes=parts["learning_notes"],
+        diagnostics=parts["diagnostics"],
+        daily_learning_content=parts["daily_learning_content"],
+        initial_stage=parts["initial_stage"],
+        module_catalog=parts["module_catalog"],
+        vocabulary_review=parts["vocabulary_review"],
+        stage_outlines=parts["stage_outlines"],
+        timetable_changes=parts["timetable_changes"],
+        site_releases=parts["site_releases"],
+        slider_plans=parts["slider_plans"],
+        content_sequences=parts["content_sequences"],
+        stage_calendar=parts["stage_calendar"],
+        daily_lessons=parts["daily_lessons"],
+        daily_reviews=parts["daily_reviews"],
+        card_batches=parts["card_batches"],
+        lesson_block_library=parts["lesson_block_library"],
+        stage_lesson_layouts=parts["stage_lesson_layouts"],
+        lesson_figures=parts["lesson_figures"],
+        unit_landings=parts["unit_landings"],
+        learner_profile=parts["learner_profile"],
+        daily_ai_command=parts["daily_ai_command"],
+        question_ai_command=parts["question_ai_command"],
+        lesson_figure_command=parts["lesson_figure_command"],
+        notify_script=parts["notify_script"],
+        site_pull_script=parts["site_pull_script"],
+        site_release_script=parts["site_release_script"],
         staging=parts["staging"],
         projection=parts["projection"],
         local_sha256=local_sha256,
@@ -890,6 +1242,20 @@ def _add_selection_context(exc: ContractError, source_label: str) -> ContractErr
     return ContractError(f"{message} (selected via {source_label})", exc.path)
 
 
+def workspace_from_bytes(source: Path, raw_bytes: bytes) -> Workspace:
+    """Validate registry bytes as if they were stored at ``source`` (§6.6).
+
+    Paths resolve against ``source.parent`` and the local overlay next to ``source`` applies,
+    so a planned registry edit is checked under the real root without being written.
+    """
+    raw = _parse_registry(raw_bytes)
+    parts = _parse_document(raw, source.parent)
+    local_bytes, local_parts = _read_local_overlay(source, _mapping(raw, ""))
+    parts.update(local_parts)
+    local_hash = hashlib.sha256(local_bytes).hexdigest() if local_bytes is not None else None
+    return _workspace_from_parts(source, raw_bytes, parts, local_hash)
+
+
 def load_workspace(path: str | Path | None = None) -> Workspace:
     """Load and validate a registry without touching any registered paths."""
     source, source_label = _select_workspace(None, path)
@@ -898,14 +1264,7 @@ def load_workspace(path: str | Path | None = None) -> Workspace:
             raw_bytes = source.read_bytes()
         except OSError as exc:
             raise ContractError(f"cannot read workspace file: {exc}", source_label) from exc
-        raw = _parse_registry(raw_bytes)
-        parts = _parse_document(raw, source.parent)
-        local_bytes, local_parts = _read_local_overlay(source, _mapping(raw, ""))
-        parts.update(local_parts)
-        local_hash = (
-            hashlib.sha256(local_bytes).hexdigest() if local_bytes is not None else None
-        )
-        return _workspace_from_parts(source, raw_bytes, parts, local_hash)
+        return workspace_from_bytes(source, raw_bytes)
     except ContractError as exc:
         contextual = _add_selection_context(exc, source_label)
         if contextual is exc:

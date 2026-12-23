@@ -28,7 +28,6 @@ from ky.knowledge import (
 )
 from ky.knowledge.tree_grammar import TreeGrammarError, select_tree_grammar
 from ky.models import load_config
-from ky.projection import build_projection
 from ky.schedule.state_snapshot import build_snapshot
 from ky.workspace import load_workspace
 from tools.verify_tree import main as verify_tree
@@ -288,21 +287,9 @@ class KnowledgeTreePortContractTests(unittest.TestCase):
             )
             snapshot_total = snapshot.subject(subject).tree_total
 
-            projection_path = root / "out.sqlite"
-            build_projection(workspace, projection_path)
-            with closing(sqlite3.connect(projection_path)) as connection:
-                projected_ids = [
-                    row[0]
-                    for row in connection.execute(
-                        "SELECT knowledge_point_id FROM knowledge_points "
-                        "WHERE subject_id=? ORDER BY knowledge_point_id",
-                        (subject,),
-                    )
-                ]
             expected_ids = [
                 point.knowledge_point_id for point in load_knowledge_points(tree_path)
             ]
-            self.assertEqual(set(projected_ids), set(expected_ids))
 
             for point in load_knowledge_points(tree_path):
                 for source in point.sources:
@@ -321,7 +308,7 @@ class KnowledgeTreePortContractTests(unittest.TestCase):
             self.assertEqual(result, 0, output.getvalue())
             self.assertIn(f"({len(expected_ids)} nodes validated", output.getvalue())
             self.assertTrue(load_knowledge_points(tree_path)[0].frequency)
-            return snapshot_total.count, projected_ids
+            return snapshot_total.count, expected_ids
 
     def test_readers_accept_same_tree_with_deterministic_frequency(self) -> None:
         count, projected_ids = self._exercise_readers(
@@ -342,8 +329,6 @@ class KnowledgeTreePortContractTests(unittest.TestCase):
                     load_config(CONFIG_PATH), (), today=date(2026, 9, 25),
                     vocab_db=root / "missing-vocabulary.sqlite", workspace=workspace,
                 )
-            with self.assertRaises(KnowledgePointError):
-                build_projection(workspace, root / "out.sqlite")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 result = verify_tree([

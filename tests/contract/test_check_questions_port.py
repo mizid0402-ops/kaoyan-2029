@@ -3,19 +3,37 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 
 import yaml
 
 from ky.models import ContractError
-from ky.review.check_questions import candidate_check_questions
+from ky.review.check_questions import candidate_check_questions, load_check_question_sources
 from ky.workspace import load_workspace
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = REPO_ROOT / "kaoyan.workspace.yaml"
+BASELINE_COMMIT = "f15d6973235996f1ba964d461a043c926c708e17"
+SYNTHETIC_SUBJECT = "alpha"
+SYNTHETIC_POINT = f"{SYNTHETIC_SUBJECT}.demo.item"
+
+
+def _baseline_port():
+    revision = f"{BASELINE_COMMIT}:ky/review/check_questions.py"
+    with tempfile.TemporaryFile() as output:
+        subprocess.run(["git", "show", revision], cwd=REPO_ROOT, stdout=output, check=True)
+        output.seek(0)
+        source = output.read()
+    if b"textbook_only" in source or b"def candidate_check_questions(" not in source:
+        raise AssertionError(f"{revision} is not the pre-question-source M24 module")
+    module = ModuleType("check_questions_baseline")
+    exec(compile(source, revision, "exec"), vars(module))
+    return module
 
 
 def _temporary_workspace(
@@ -24,27 +42,27 @@ def _temporary_workspace(
     *,
     missing: bool = False,
     topic_weights: dict | None = None,
+    question_source: str = "full_exam",
+    register_weights: bool = True,
+    subject: str = "math1",
 ) -> Path:
     source = yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))
-    subject = "math1"
     root = directory / "workspace"
     root.mkdir()
-    source["subjects"] = {subject: source["subjects"][subject]}
-    source["subjects"][subject]["tree_grammar"] = "named_chapters"
-    source["reference"]["knowledge_trees"] = {
-        subject: source["reference"]["knowledge_trees"][subject]
+    source["subjects"] = {
+        subject: {"name": subject, "tree_grammar": "named_chapters",
+                  "question_source": question_source}
     }
-    source["reference"]["exam_indexes"] = {subject: ["indexes/questions.json"]}
+    source["reference"]["exam_indexes"] = {} if missing else {subject: ["indexes/questions.json"]}
     source["reference"].pop("paper_shapes", None)
     source["reference"].pop("syllabus_versions", None)
-    source["reference"]["topic_weights"] = "weights/topic_weights.json"
     tree_path = root / "trees/knowledge.yaml"
     tree_path.parent.mkdir()
     points = [
-        ("math1.demo.chapter", "chapter"),
-        ("math1.demo.content", "content"),
-        ("math1.demo.requirements", "requirements"),
-        ("math1.demo.requirements.item-01", "item"),
+        (f"{subject}.demo.chapter", "chapter"),
+        (f"{subject}.demo.content", "content"),
+        (f"{subject}.demo.requirements", "requirements"),
+        (f"{subject}.demo.requirements.item-01", "item"),
     ]
     tree_path.write_text(yaml.safe_dump([
         {"schema_version": 1, "knowledge_point_id": point_id, "title": title,
@@ -58,30 +76,109 @@ def _temporary_workspace(
         index_path = root / "indexes/questions.json"
         index_path.parent.mkdir()
         index_path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
-    weights_path = root / "weights/topic_weights.json"
-    weights_path.parent.mkdir()
-    topic_document = {"topic_weight": {subject: {}}}
-    if topic_weights is not None:
-        topic_document["per_question"] = topic_weights
-    weights_path.write_text(json.dumps(topic_document), encoding="utf-8")
+    if register_weights:
+        source["reference"]["topic_weights"] = "weights/topic_weights.json"
+        weights_path = root / source["reference"]["topic_weights"]
+        weights_path.parent.mkdir()
+        topic_document = {"topic_weight": {subject: {}}}
+        if topic_weights is not None:
+            topic_document["per_question"] = topic_weights
+        weights_path.write_text(json.dumps(topic_document), encoding="utf-8")
+    else:
+        source["reference"].pop("topic_weights", None)
     registry = root / "kaoyan.workspace.yaml"
     source["reference"]["knowledge_trees"] = {subject: "trees/knowledge.yaml"}
     registry.write_text(yaml.safe_dump(source, allow_unicode=True), encoding="utf-8")
     return registry
 
 
-def _entry(question_id: str, year: int, number: int, weight: float) -> dict:
+def _entry(question_id: str, year: int, number: int, weight: float, *, subject="math1") -> dict:
     return {
         "question_id": question_id,
-        "subject_id": "math1",
+        "subject_id": subject,
         "exam_year": year,
         "number": number,
-        "knowledge_point_weights": {"math1.demo.item": weight},
+        "knowledge_point_weights": {f"{subject}.demo.item": weight},
         "locator": {"page": year - 2000, "line": number},
     }
 
 
 class CheckQuestionsPortContractTest(unittest.TestCase):
+    def test_textbook_only_does_not_read_registered_index(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            registry = _temporary_workspace(
+                Path(temporary), [], question_source="textbook_only", subject=SYNTHETIC_SUBJECT,
+            )
+            (registry.parent / "indexes/questions.json").write_text("{", encoding="utf-8")
+            workspace = load_workspace(registry)
+            self.assertEqual(
+                load_check_question_sources(workspace, [SYNTHETIC_SUBJECT])["indexes"],
+                {SYNTHETIC_SUBJECT: []},
+            )
+            self.assertEqual(
+                candidate_check_questions(workspace, SYNTHETIC_POINT),
+                {"candidates": [], "fallback": "ai_generated_allowed"},
+            )
+
+    def test_partial_recall_uses_registered_index_or_allows_fallback(self) -> None:
+        entries = [_entry("recall", 2025, 1, 0.8, subject=SYNTHETIC_SUBJECT)]
+        cases = (("full_exam", False), ("partial_recall", False), ("partial_recall", True))
+        results = []
+        for question_source, missing in cases:
+            with tempfile.TemporaryDirectory() as temporary:
+                registry = _temporary_workspace(
+                    Path(temporary), entries, question_source=question_source, missing=missing,
+                    subject=SYNTHETIC_SUBJECT,
+                )
+                results.append(candidate_check_questions(load_workspace(registry), SYNTHETIC_POINT))
+        full_exam, registered_recall, missing_recall = results
+        self.assertEqual(registered_recall, full_exam)
+        self.assertEqual(registered_recall["candidates"][0]["source"], "past_question")
+        self.assertEqual(missing_recall, {"candidates": [], "fallback": "ai_generated_allowed"})
+
+    def test_unregistered_topic_weights_keep_direct_and_index_weights(self) -> None:
+        direct = _entry("direct", 2025, 1, 0.0, subject=SYNTHETIC_SUBJECT)
+        direct.pop("knowledge_point_weights")
+        direct["knowledge_point_id"] = SYNTHETIC_POINT
+        weighted = _entry("weighted", 2025, 2, 0.8, subject=SYNTHETIC_SUBJECT)
+        with tempfile.TemporaryDirectory() as temporary:
+            registry = _temporary_workspace(
+                Path(temporary), [direct, weighted], register_weights=False,
+                subject=SYNTHETIC_SUBJECT,
+            )
+            result = candidate_check_questions(load_workspace(registry), SYNTHETIC_POINT)
+        self.assertEqual(
+            [(item["question_id"], item["weight"]) for item in result["candidates"]],
+            [("direct", 1.0), ("weighted", 0.8)],
+        )
+
+    def test_full_exam_matches_fixed_baseline(self) -> None:
+        baseline = _baseline_port()
+        direct = _entry("direct", 2025, 1, 0.0, subject=SYNTHETIC_SUBJECT)
+        direct.pop("knowledge_point_weights")
+        direct.update(knowledge_point_id=SYNTHETIC_POINT, question_type="short_answer")
+        entries = [direct, _entry("heavy", 2024, 2, 0.9, subject=SYNTHETIC_SUBJECT),
+                   _entry("light", 2025, 3, 0.2, subject=SYNTHETIC_SUBJECT)]
+        chapter = _entry("chapter", 2025, 4, 0.0, subject=SYNTHETIC_SUBJECT)
+        chapter["knowledge_point_weights"] = {f"{SYNTHETIC_SUBJECT}.demo.chapter": 0.5}
+        cases = (
+            (SYNTHETIC_POINT, {}),
+            (SYNTHETIC_POINT, {"exclude": {"direct"}, "limit": 1}),
+            (f"{SYNTHETIC_SUBJECT}.demo.requirements.item-01", {"ancestor_fallback": True}),
+            (SYNTHETIC_POINT, {"include_details": True}),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            registry = _temporary_workspace(
+                Path(temporary), [*entries, chapter], subject=SYNTHETIC_SUBJECT,
+            )
+            workspace = load_workspace(registry)
+            for point, options in cases:
+                with self.subTest(point=point, options=options):
+                    self.assertEqual(
+                        candidate_check_questions(workspace, point, **options),
+                        baseline.candidate_check_questions(workspace, point, **options),
+                    )
+
     def test_duplicate_question_id_in_one_index_is_rejected_at_second_entry(self) -> None:
         entry = _entry("q1", 2024, 1, 0.8)
         with tempfile.TemporaryDirectory() as temporary:

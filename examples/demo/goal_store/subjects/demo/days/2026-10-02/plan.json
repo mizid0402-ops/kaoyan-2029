@@ -1,0 +1,87 @@
+{
+  "plan_id": "demo:2026-10-02:g@demo-r1:l@demo-r1:stage-1",
+  "subject_id": "demo",
+  "as_of": "2026-10-02",
+  "current_stage_id": "stage-1",
+  "available_minutes": 90,
+  "total_allocated_minutes": 70,
+  "unused_minutes": 20,
+  "deadline_pacing": {
+    "deadline": "2026-10-15",
+    "mode": "soft",
+    "remaining_total_days": 14,
+    "remaining_plan_days": 11,
+    "buffer_days": 3,
+    "remaining_requirement_count": 5,
+    "remaining_requirement_minutes": 195,
+    "recommended_daily_minutes": 90,
+    "min_daily_minutes": 45,
+    "budget_source": "deadline_auto",
+    "pace_status": "on_track",
+    "gap_minutes": 0
+  },
+  "channels": [
+    {
+      "channel": "review",
+      "allocated_minutes": 20,
+      "selected_ids": [
+        "demo.req.binary-search-bounds"
+      ],
+      "deferred_ids": []
+    },
+    {
+      "channel": "mainline",
+      "allocated_minutes": 50,
+      "selected_ids": [
+        "demo.req.hash-collision-tradeoff"
+      ],
+      "deferred_ids": []
+    }
+  ],
+  "training_items": [
+    {
+      "channel": "review",
+      "requirement_id": "demo.req.binary-search-bounds",
+      "knowledge_point_id": "demo.search.binary_bounds",
+      "kind": "review",
+      "estimated_minutes": 20,
+      "reason": "合成演示项：次日巩固前一天学习内容",
+      "practice_spec": {
+        "mode": "transfer_check",
+        "focus_action": "将左闭右开二分迁移为查找最后一个 <= target 的元素",
+        "focus_condition": "数组允许为空或所有元素均大于 target",
+        "focus_pass_anchor": "正确处理空结果返回 -1，且边界更新无越界",
+        "focus_state": "fragile",
+        "target_id": "demo.target.search-basics",
+        "probes": []
+      }
+    },
+    {
+      "channel": "mainline",
+      "requirement_id": "demo.req.hash-collision-tradeoff",
+      "knowledge_point_id": "demo.hash.collision_strategy",
+      "kind": "new",
+      "estimated_minutes": 50,
+      "reason": "合成演示项：新学主线任务，与复习通道并行展示",
+      "practice_spec": {
+        "mode": "focused_drill",
+        "focus_action": "对比拉链法与开放定址法在装载因子升高时的性能变化",
+        "focus_condition": "给出指定装载因子与删除场景，说明适用策略",
+        "focus_pass_anchor": "能说明开放定址法删除为何需墓碑标记以及聚集效应的影响",
+        "focus_state": "untested",
+        "target_id": "demo.target.hash-basics",
+        "probes": []
+      }
+    }
+  ],
+  "review_selected": [
+    {
+      "review_id": "demo-rev-001",
+      "subject_id": "demo",
+      "title": "二分查找区间不变式复盘",
+      "estimated_minutes": 20
+    }
+  ],
+  "card_selected": [],
+  "excluded_unchecked_targets": []
+}

@@ -1,18 +1,22 @@
-# 日计划与学习记录存储端口（M11 DayPlan / M13 DayPlanStore）
+# 日计划与学习记录存储端口（M11 日计划 / M10 完成事件 / M11′ 月结 / M27 冻结）
 
-本规格描述 M11 的 `DayPlan` 模型与护栏 `check_invariants`，以及 M13 `DayPlanStore` 的目录布局、
-写入与读取语义、只写一次的记录，和放在同一模块里的复习队列推进入口。它**只描述现有行为**
+本规格描述 M11 的 `DayPlan` 模型与护栏 `check_invariants`，以及日计划与事件存储的目录布局、
+写入与读取语义、只写一次的记录，和 M10 的复习队列推进入口。它**只描述现有行为**
 （WP-S3，2026-09-27）：代码与旧文档不一致时以代码为准，出入列在 §10。
 
 实现：`ky/schedule/longitudinal.py`（`DayPlan`、`check_invariants`）、
-`ky/storage/day_plan_store.py`（`DayPlanStore`、`parse_day_plan`、`preflight_review_queue`、
-`advance_review_queue`）、`ky/storage/atomic.py`（`replace_bytes`）。
+`ky/plan_store/day.py`（`DayPlanStore`、`parse_day_plan`）、
+`ky/schedule/completion_store.py`（`CompletionStore`）、
+`ky/schedule/monthly_close_store.py`（`MonthCloseStore`）、
+`ky/freeze/event_store.py`（`FreezeEventStore`）、
+`ky/schedule/queue_advance.py`（`preflight_review_queue`、`advance_review_queue`、`advance_with`）。
+原子写与记录辅助在 `ky/file_io/atomic.py`、`ky/file_io/records.py`（M13）。
 
 以下内容由其他规格负责，本文只引用、不重复：
 
 | 主题 | 规格 |
 |---|---|
-| `read_state_sources()` 的返回形状、来源摘要、单次读取 | `contracts/state_sources.md` |
+| `read_plan_state_sources(root)` 的返回形状、来源摘要、单次读取 | `contracts/state_sources.md` |
 | manifest 来源字段 `actor` / `input_hash` 的含义、`day_plan_provenance()`、M19 提案与 apply | `contracts/planner_port.md` |
 | 冻结 / 重启事件的格式、序号、锁存判定、CLI 冻结门 | `contracts/freeze.md` |
 | 手填可用时间文件与"当日上限"的来源 | `contracts/availability.md` |
@@ -57,7 +61,7 @@
 `parse_day_plan` 检查，本函数不重复（§10 D3，WP-R3 已修）。
 上述规则的回归测试在 `tests/test_longitudinal.py`。
 
-## 2. 存储目录布局（M13）
+## 2. 存储目录布局
 
 存储根目录来自工作区 `write_target("state.plans")`，CLI `--store` 可覆盖。记录按其自身日期落在
 `YYYY-MM` 月目录中：
@@ -73,7 +77,7 @@
 ```
 
 不存在的根目录是空库：各 `load_*` 返回 `None` 或空元组，`delivered_words()` 返回空集。
-根路径存在但不是目录时 `read_state_sources()` 报错，见 `contracts/state_sources.md`。
+根路径存在但不是目录时 `read_plan_state_sources(root)` 报错，见 `contracts/state_sources.md`。
 
 ## 3. 日计划文件格式
 
@@ -99,7 +103,7 @@
 
 构造参数：`DayPlanStore(root, *, subject_weights=None, max_single_item_minutes=None,
 availability=None, freeze_gate=None)`。存储不自带缺省值：`subject_weights` 缺省为空映射，
-此时每次写日计划都因 `no active subjects` 被拒；只做月结 / 完成事件的调用方可以省略它。
+此时每次写日计划都因 `no active subjects` 被拒。
 CLI 从已加载的配置传入在考科目权重，从工作区传入 availability 与冻结门。
 
 `write_day_plan(day_plan, *, actor="unknown", input_hash=None) -> WriteReport` 依次执行：
@@ -124,7 +128,7 @@ CLI 从已加载的配置传入在考科目权重，从工作区传入 availabil
 （`tests/test_day_plan_store.py`）；第 5 步重读失败时也不留下文件。
 
 `actor` 与 `input_hash` 原样写入 manifest，存储本身不校验它们（M19 负责，§10 D5）。旧版本文件
-不会被改写或删除，但只有当前版本带来源信息（`contracts/planner_port.md` §M13 provenance）。
+不会被改写或删除，但只有当前版本带来源信息（`contracts/planner_port.md` §M11 provenance）。
 读取旧 manifest 时缺失的 `actor` / `input_hash` 视为 `unknown` / null，下一次写入把整份 manifest 升为
 schema 2。
 
@@ -138,12 +142,16 @@ schema 2。
   文件的 SHA-256，不一致时抛 `StorageError`，路径为该文件，再解析返回。
 - `load_month(year, month) -> tuple[DayPlan, ...]`：该月全部当前版本，按日期排序。
 - `day_plan_provenance(day)`：见 `contracts/planner_port.md`。
-- `read_state_sources()`：见 `contracts/state_sources.md`。
+- `read_plan_state_sources(root)`：见 `contracts/state_sources.md`。
 
 manifest 读取只把缺失的来源字段补成缺省值，不校验 `schema_version` 与条目形状（§10 D4）。
 
 ## 6. 只写一次的记录：完成事件与月结
 
+`CompletionStore(root)` 管完成事件；`MonthCloseStore(root)` 管月结。
+
+`CompletionStore.event_file(event) -> tuple[str, bytes]` 返回相对于 `root` 的 POSIX 文件名
+`YYYY-MM/completion--<day>.yaml` 和 `write_completion_event` 使用的相同字节；不写文件。
 完成事件与月结是历史事实（"不能被改分"），同一天 / 同一月的第二次写入直接拒绝，不替换。
 
 - `write_completion_event(event) -> WriteReport`：路径 `<YYYY-MM>/completion--<日期>.yaml`。
@@ -160,34 +168,40 @@ manifest 读取只把缺失的来源字段补成缺省值，不校验 `schema_ve
 - `write_month_close(month_close) -> WriteReport`：路径 `<YYYY-MM>/month_close.yaml`，已存在即拒绝。
   写出 `schema_version: 1` 与 `MonthClose` 的全部字段（包括 `actual_*` 与
   `vocab_delivered_vs_planned`）；临时文件重读校验后发布，`version` 为 `None`。
-  `load_month_close(year, month)` 在文件不存在时为 `None`。`MonthClose` 由 M11
+  `load_month_close(year, month)` 在文件不存在时为 `None`。`MonthClose` 由 M11′
   `ky/schedule/monthly_close.close_month` 计算，只报告不建议。
 
 "只写一次"由"先检查目标是否存在、再 `os.replace`"实现，不是原子的不覆盖发布（§10 D1）。
 
 ## 7. 冻结与重启事件
 
-格式、序号、文件名、读取校验与锁存语义见 `contracts/freeze.md`。本模块的补充约定：
+格式、序号、文件名、读取校验与锁存语义见 `contracts/freeze.md`。`FreezeEventStore(root)` 的补充约定：
 
 - `write_freeze_record(day, status_mapping)` 与 `write_resume_record(day, mapping)` 返回
   `WriteReport`，`version` 为 `None`。
 - 载荷不是映射时抛 `StorageError`，路径分别为 `freeze.status` 与 `resume.resume`，不写任何文件。
 - 序号为 `freeze_events()` 中最大序号加一；发布走 §8 的不覆盖硬链接。
+- `resume_resets() -> tuple[ResumeReset, ...]`（M50-A1，2026-11-10）：读与 `freeze_events()` 同一批 `freeze/` 文件
+  （路径、序号、种类、日期校验共用同一个解析，不另写一份），返回每条 `kind: resume` 记录里 `resume.items[*]` 中
+  `reset_for_relearning` 为 `true` 的项，按（记录日期、序号）升序、记录内保持写入顺序。`items` 缺失视为空；
+  `items` 不是列表、项不是映射、`review_id` 不是非空字符串、`reset_for_relearning` 不是布尔（含缺失）→ `StorageError`，
+  路径带记录路径（如 `<记录路径>.resume.items[0].reset_for_relearning`）。`FreezeEvent`、`freeze_events()`、
+  `DayPlanStateSources` 不变。详见 `contracts/freeze.md` 的"Resume resets read port"。
 
 ## 8. 原子写辅助
 
 | 辅助 | 位置 | 语义 | 使用者 |
 |---|---|---|---|
-| `_write_atomically(final, data, *, reread_check)` | `day_plan_store.py`（私有） | 建父目录；写同目录临时文件；`reread_check(临时文件)`；`os.replace` 到目标；失败时删临时文件 | 日计划版本、日计划 manifest、完成事件、月结 |
-| `_write_once_atomically(final, data, *, reread_check)` | 同上（私有） | 临时文件重读校验后 `os.link` 到目标；目标已存在报"序号已被占用，请重试"，其他 `OSError` 报无法硬链接发布；最后总是删临时文件 | 冻结 / 重启事件 |
-| `replace_bytes(path, data)` | `ky/storage/atomic.py`（公开） | 父目录须已存在；`mkstemp` 同目录临时文件；`os.replace`；不重读 | M19 输入包、`RoutePlanStore` manifest |
+| `replace_checked(final_path, data, *, reread_check)` | `ky/file_io/atomic.py`（公开） | 建父目录；写同目录临时文件；`reread_check(临时文件)`；`os.replace` 到目标；失败时删临时文件 | 日计划版本、日计划 manifest、完成事件、月结 |
+| `write_once_checked(final_path, data, *, reread_check)` | 同上（公开） | 临时文件重读校验后 `os.link` 到目标；`os.link` 失败抛 `PublishError`（`OSError` 子类，原异常在 `__cause__`，目标已存在时是 `FileExistsError`），写临时文件或重读的错误原样上抛；最后清理临时文件。冻结事件 store 负责翻译为原存储错误 | 冻结 / 重启事件 |
+| `replace_bytes(path, data)` | `ky/file_io/atomic.py`（公开） | 父目录须已存在；`mkstemp` 同目录临时文件；`os.replace`；不重读 | M19 输入包、`RoutePlanStore` manifest |
 
 三者都替换目录项而不打开旧 inode，因此不会写穿指向外部文件的硬链接。新代码做普通替换写时用公开的
-`replace_bytes`；"只写一次"用 `os.link` 模式（参照 `ky/storage/route_store.py`）。私有辅助不对外。
+`replace_bytes`；"只写一次"用 `os.link` 模式（参照 `ky/plan_store/route.py`）。
 
 ## 9. 复习队列推进：`preflight_review_queue` / `advance_review_queue`
 
-这两个函数位于本模块，但作用于 M13 `ReviewShardStore` 与 M10 `ReviewAlgorithm`。D8′ 的业务规则
+这两个函数位于 `ky/schedule/queue_advance.py`，作用于 M65 `ReviewShardStore` 与 M10 `ReviewAlgorithm`。D8′ 的业务规则
 （只算一次、补录、schema-1 队列）见 `contracts/review_progress.md`；这里固定函数层面的约定。
 
 `preflight_review_queue(review_store, event, *, source_state=None) -> None` 只检查、不写：
@@ -225,14 +239,14 @@ advanced"并退出 2。
 | D1 | 完成事件与月结的"只写一次"是 `path.exists()` 后 `os.replace`，不是 `AGENTS.md` 已知缺陷第 1 条要求的 `os.link` 原子不覆盖发布；两次检查之间另一个写入者可被覆盖 | 安全登记（需要并发写入者恰好插入） |
 | D2 | 原先 `parse_day_plan` 只接受字符串 `day`，拒绝未加引号的 YAML 日期标量；`"2026-13-01"` 这类非法日期字符串抛 `ValueError`，`day-plan submit` 出 traceback | **WP-R3 已修**：接受日期标量，非法日期字符串为 `StorageError`（退出 2），见 §3；回归测试 `tests.test_day_plan_store.HandWrittenPlanInputTest`、`tests.test_cli.DayPlanCliTest` |
 | D3 | 原先 `parse_day_plan` 不检查数值类型：字符串分钟数使 `check_invariants` 抛 `TypeError`（traceback）；布尔值与浮点数被当作数字接受并落盘 | **WP-R3 已修**：非整数（含布尔、浮点）为 `StorageError`（退出 2），见 §3；回归测试同 D2 |
-| D4 | 日计划 manifest 读取不校验 `schema_version` 与条目键；条目缺 `date` / `path` 等键时抛 `KeyError`。`load_day_plan` 对缺失的当前版本文件抛 `FileNotFoundError`，而 `read_state_sources()` 已改为 `StorageError`（sol 136 M1） | 安全登记（需手工篡改 / 删除内部文件） |
+| D4 | 日计划 manifest 读取不校验 `schema_version` 与条目键；条目缺 `date` / `path` 等键时抛 `KeyError`。`load_day_plan` 对缺失的当前版本文件抛 `FileNotFoundError`，而 `read_plan_state_sources(root)` 已改为 `StorageError`（sol 136 M1） | 安全登记（需手工篡改 / 删除内部文件） |
 | D5 | `DayPlanStore.write_day_plan` 不校验 `actor` / `input_hash`，而 `RoutePlanStore.write_route_plan` 会校验；目前只有 M19 保证其形状 | 登记；如需对齐另开工作包 |
 | D6 | 日计划版本文件用 `os.replace` 发布，崩溃遗留的孤儿版本会被下一次写入覆盖；`RoutePlanStore` 对同类孤儿拒绝并要求用户手动删除 | 行为可接受（孤儿从未被引用），记录差异 |
 | D7 | `load_day_plan` 先 `read_bytes` 核对摘要、再经 `read_text` 解析，同一文件读两次（`AGENTS.md` 已知缺陷第 2 条）；`day-plan record` 的预检与推进也各读一次队列 | 安全登记（需另一进程在两次读取之间替换文件） |
-| D8 | `load_month_completions` 不核对文件名与事件日期是否一致，而 `delivered_words()` 与 `read_state_sources()` 会核对 | 安全登记（需手工放错文件） |
+| D8 | `load_month_completions` 不核对文件名与事件日期是否一致，而 `delivered_words()` 与 `read_plan_state_sources(root)` 会核对 | 安全登记（需手工放错文件） |
 | D9 | 模块内注释（"CompletionEvent -> ReviewShardStore" 一节）仍写"同日同质量视为重放、同日不同质量拒绝"，已被 D8′ 的 completion ID 规则取代；模块 docstring 称所有记录都经 `os.replace` 发布，冻结事件实际用 `os.link` | 文档过时，代码正确 |
 | D10 | `contracts/freeze.md` 写冻结门"在每次文件提交前"运行；实际只在版本文件发布前（原计划与重读各一次）运行，manifest 替换前不再调用 | 措辞差异，行为与本规格 §4 一致 |
-| D11 | `docs/模块地图.md` M13 的验收命令未包含本规格的契约测试 | 模块地图更新时补上 |
+| D11 | `docs/模块地图.md` 日计划存储的验收命令未包含本规格的契约测试 | 模块地图更新时补上 |
 
 ## 11. 契约测试
 

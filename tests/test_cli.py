@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +27,7 @@ from ky.__main__ import SUBCOMMANDS, timetable_main
 from ky.models import load_config
 from ky.schedule.planning import Phase, RoutePlan
 from ky.workspace import WORKSPACE_ENV, load_workspace
+from tests._baseline_harness import legacy_cli_command
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = REPO_ROOT / "tests" / "fixtures"
@@ -36,6 +37,7 @@ REVIEWS_NORMAL = FIXTURES / "reviews" / "reviews-normal.yaml"
 
 CONFIG_MINIMAL_TEXT = CONFIG_MINIMAL.read_text(encoding="utf-8")
 LEGACY_CLI_REVISION = "0c3b3e54929a9b72aa740f410b7302e51b646f41"
+DEFAULTS_BASELINE_REVISION = "061fd173daf39691a0911fa29901222c12038089"
 
 
 def _legacy_cli_path(directory: Path) -> Path:
@@ -53,6 +55,21 @@ def _legacy_cli_path(directory: Path) -> Path:
     return legacy_path
 
 
+def _defaults_baseline_path(directory: Path) -> Path:
+    result = subprocess.run(
+        ["git", "show", f"{DEFAULTS_BASELINE_REVISION}:ky/__main__.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=True,
+    )
+    source = result.stdout
+    if b'parser.add_argument("--config", required=True)' not in source:
+        raise AssertionError("git show did not return the required-config baseline")
+    baseline_path = directory / "baseline_main.py"
+    baseline_path.write_bytes(source)
+    return baseline_path
+
+
 def run_raw_ky(
     args: list[str], *, legacy_main: Path | None = None, cwd: Path = REPO_ROOT,
     clear_workspace_env: bool = False,
@@ -65,7 +82,7 @@ def run_raw_ky(
     if clear_workspace_env:
         env.pop(WORKSPACE_ENV, None)
     command = (
-        [sys.executable, str(legacy_main)] if legacy_main is not None
+        legacy_cli_command(REPO_ROOT, legacy_main) if legacy_main is not None
         else [sys.executable, "-m", "ky"]
     )
     return subprocess.run(command + args, cwd=cwd, env=env, capture_output=True)
@@ -132,23 +149,24 @@ class CliContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = Path(tmp) / "review-queue" / "manifest.yaml"
             ReviewShardStore(manifest.parent).write(load_review_items(REVIEWS_NORMAL))
-            flat = run_cli(
-                "--config", str(CONFIG_MINIMAL), "--items", str(REVIEWS_NORMAL),
-                "--date", "2026-09-12", "--json",
-            )
-            sharded = run_cli(
-                "--config", str(CONFIG_MINIMAL), "--items", str(manifest.parent),
-                "--date", "2026-09-12", "--json",
-            )
-            manifest_file = run_cli(
-                "--config", str(CONFIG_MINIMAL), "--items", str(manifest),
-                "--date", "2026-09-12", "--json",
-            )
+
+            # Run outside any workspace: a local workspace with M44 review sessions would
+            # order groups by first appearance, which differs between storage formats.
+            def preflight_json(items: Path):
+                return run_raw_ky(
+                    ["preflight", "--config", str(CONFIG_MINIMAL), "--items", str(items),
+                     "--date", "2026-09-12", "--json"],
+                    cwd=Path(tmp), clear_workspace_env=True,
+                )
+
+            flat = preflight_json(REVIEWS_NORMAL)
+            sharded = preflight_json(manifest.parent)
+            manifest_file = preflight_json(manifest)
 
         for result in (flat, sharded, manifest_file):
             self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(flat.stdout.encode("utf-8"), sharded.stdout.encode("utf-8"))
-        self.assertEqual(flat.stdout.encode("utf-8"), manifest_file.stdout.encode("utf-8"))
+        self.assertEqual(flat.stdout, sharded.stdout)
+        self.assertEqual(flat.stdout, manifest_file.stdout)
 
     def test_preflight_empty_review_store_is_contract_violation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -305,6 +323,27 @@ def _registry_with_queue(workspace_root: Path, queue: str) -> Path:
     registry = workspace_root / "kaoyan.workspace.yaml"
     registry.write_text(_yaml.safe_dump(source, allow_unicode=True, sort_keys=False),
                         encoding="utf-8")
+    return registry
+
+
+def _registry_for_cli_defaults(workspace_root: Path, *, config: str | None, routes: str | None):
+    import yaml as _yaml
+
+    source = _yaml.safe_load((REPO_ROOT / "kaoyan.workspace.yaml").read_text(encoding="utf-8"))
+    source["reference"]["knowledge_trees"] = {}
+    source["reference"].pop("syllabus_versions", None)
+    source["settings"] = {"exam_config": config} if config is not None else {}
+    state = {"review_queue": "data/review_queue", "plans": "data/plans"}
+    if routes is not None:
+        state["routes"] = routes
+    source["state"] = state
+    workspace_root.mkdir(parents=True, exist_ok=True)
+    registry = workspace_root / "kaoyan.workspace.yaml"
+    registry.write_text(_yaml.safe_dump(source, allow_unicode=True, sort_keys=False),
+                        encoding="utf-8")
+    from ky.storage.review_shards import ReviewShardStore
+
+    ReviewShardStore(workspace_root / "data" / "review_queue").write(())
     return registry
 
 
@@ -638,39 +677,122 @@ class CliLegacyOutputTest(unittest.TestCase):
         end = output.index(b"  --json", start)
         return output[:start] + output[end:]
 
-    def test_preflight_and_argument_errors_match_fixed_legacy_bytes(self) -> None:
+    def test_preflight_help_and_unknown_subcommand(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             legacy_main = _legacy_cli_path(Path(tmp))
+            for args in (["preflight", "-h"], ["--date", "2026-09-15", "-h"]):
+                with self.subTest(args=args):
+                    new = run_raw_ky(args)
+                    self.assertEqual(new.returncode, 0, new.stderr)
+                    self.assertIn(b"--config CONFIG", new.stdout)
+                    self.assertIn(b"(default: workspace registry)", new.stdout)
+                    start = new.stdout.index(b"  --freeze-backlog-days")
+                    end = new.stdout.index(b"  --json", start)
+                    self.assertEqual(new.stdout[start:end], (
+                        b"  --freeze-backlog-days FREEZE_BACKLOG_DAYS\r\n"
+                        b"                        freeze when overdue queued or scheduled reviews reach\r\n"
+                        b"                        this many configured review-cap days\r\n"
+                    ))
+            args = ["unknown-subcommand", "--config", str(CONFIG_MINIMAL)]
+            old = run_raw_ky(args, legacy_main=legacy_main)
+            new = run_raw_ky(args)
+            self.assertEqual((new.returncode, new.stdout), (old.returncode, old.stdout))
+            self.assertEqual(
+                new.stderr.split(b"py -m ky preflight: error: ", 1)[-1],
+                old.stderr.split(b"py -m ky preflight: error: ", 1)[-1],
+            )
+
+    def test_explicit_config_preflight_and_snapshot_keep_baseline_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline_main = _defaults_baseline_path(Path(tmp))
+            config_args = ["--config", str(CONFIG_MINIMAL)]
+            target = date.fromisoformat("2026-09-12") + timedelta(days=111)
             cases = (
-                ["preflight", "-h"],
-                ["--date", "2026-09-15", "-h"],
-                [],
-                ["unknown-subcommand"],
-                ["--unknown-option"],
+                ["preflight", *config_args, "--items", str(REVIEWS_NORMAL),
+                 "--date", "2026-09-12", "--json"],
+                ["snapshot", *config_args, "--items", str(REVIEWS_NORMAL), "--date",
+                 "2026-09-12", "--target-exam-date", target.isoformat(), "--vocab-db",
+                 str(Path(tmp) / "missing-vocab.sqlite"), "--json"],
             )
             for args in cases:
-                with self.subTest(args=args):
-                    old = run_raw_ky(args, legacy_main=legacy_main)
-                    new = run_raw_ky(args)
-                    if args in (["preflight", "-h"], ["--date", "2026-09-15", "-h"]):
-                        self.assertEqual(new.returncode, old.returncode)
-                        self.assertEqual(new.stderr, old.stderr)
-                        self.assertEqual(
-                            self._without_freeze_help_block(new.stdout),
-                            self._without_freeze_help_block(old.stdout),
-                        )
-                        start = new.stdout.index(b"  --freeze-backlog-days")
-                        end = new.stdout.index(b"  --json", start)
-                        self.assertEqual(new.stdout[start:end], (
-                            b"  --freeze-backlog-days FREEZE_BACKLOG_DAYS\r\n"
-                            b"                        freeze when overdue queued or scheduled reviews reach\r\n"
-                            b"                        this many configured review-cap days\r\n"
-                        ))
-                        continue
+                with self.subTest(command=args[0]):
+                    # No workspace: the baseline predates M44 sessions.
+                    isolated = {"cwd": Path(tmp), "clear_workspace_env": True}
+                    old = run_raw_ky(args, legacy_main=baseline_main, **isolated)
+                    new = run_raw_ky(args, **isolated)
                     self.assertEqual(
                         (new.returncode, new.stdout, new.stderr),
                         (old.returncode, old.stdout, old.stderr),
                     )
+
+
+class ReviewSessionPreflightTextTest(unittest.TestCase):
+    def test_text_preflight_with_session_quotas_has_no_timeline_phase(self) -> None:
+        # M44 writes session quotas but leaves phase_index None; the summary used to infer a
+        # route phase from "has quotas" and died with StopIteration (contracts/route_plan.md).
+        from ky.models import load_review_items
+        from ky.review_sessions import default_session_policy, save_session_policy
+        from ky.storage.review_shards import ReviewShardStore
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            registry = _registry_for_cli_defaults(root / "workspace", config=None, routes=None)
+            ReviewShardStore(root / "workspace" / "data" / "review_queue").write(
+                load_review_items(REVIEWS_NORMAL)
+            )
+            save_session_policy(load_workspace(registry), default_session_policy())
+            result = run_ky_at(
+                root, "preflight", "--config", str(CONFIG_MINIMAL),
+                "--workspace", str(registry), "--date", "2026-09-12",
+            )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("timeline phase", result.stdout)
+        self.assertIn("review session quotas", result.stdout)
+
+    def _phase_preflight_text(self, *, session_enabled: bool) -> str:
+        """In-process text preflight in a synthetic workspace whose budget hits route phase 1."""
+        from ky.models import load_review_items
+        from ky.review_sessions import default_session_policy, save_session_policy
+        from ky.schedule.budget import DayBudget
+        from ky.storage.review_shards import ReviewShardStore
+
+        subject_id = load_config(CONFIG_MINIMAL).active_subjects()[0].subject_id
+        budget = DayBudget(
+            total_minutes=300, total_source="base", subject_review_quotas={subject_id: 30},
+            phase_index=1, route_revision=1, base_minutes=300, base_source="route",
+        )
+        route = SimpleNamespace(phases=(SimpleNamespace(index=1, label="阶段"),))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            registry = _registry_for_cli_defaults(
+                root / "workspace", config=None, routes="data/routes",
+            )
+            ReviewShardStore(root / "workspace" / "data" / "review_queue").write(
+                load_review_items(REVIEWS_NORMAL)
+            )
+            policy = {**default_session_policy(), "enabled": session_enabled}
+            save_session_policy(load_workspace(registry), policy)
+            arguments = ["preflight", "--config", str(CONFIG_MINIMAL),
+                         "--workspace", str(registry), "--date", "2026-09-12"]
+            with patch("ky.__main__.RoutePlanStore",
+                       return_value=SimpleNamespace(current=lambda: route)), patch(
+                    "ky.__main__.resolve_day_budget", return_value=budget):
+                with redirect_stdout(io.StringIO()) as stream:
+                    code = __import__("ky.__main__", fromlist=["main"]).main(arguments)
+        self.assertEqual(code, 0)
+        return stream.getvalue()
+
+    def test_phase_hit_with_active_session_reports_session_quotas(self) -> None:
+        output = self._phase_preflight_text(session_enabled=True)
+        self.assertIn("review session quotas", output)
+        self.assertIn("(replaced by review session)", output)
+        self.assertNotIn("timeline quotas", output)
+
+    def test_phase_hit_without_session_keeps_timeline_quotas(self) -> None:
+        output = self._phase_preflight_text(session_enabled=False)
+        self.assertIn("timeline quotas", output)
+        self.assertRegex(output, r"timeline phase     : 1 阶段 \(\S+=30\)")
 
 
 class RegisteredQueueDefaultTest(unittest.TestCase):
@@ -935,6 +1057,7 @@ class SnapshotCliTest(unittest.TestCase):
         self.assertIn("missing-config.yaml", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+
     def test_route_show_rejects_zero_revision(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             result = run_ky(
@@ -995,6 +1118,216 @@ class SnapshotCliTest(unittest.TestCase):
             "--date", "not-a-date",
         )
         self.assertEqual(result.returncode, 3)
+
+
+class CliDefaultsTest(unittest.TestCase):
+    def _workspace(self, root: Path, *, bad_config: bool = False, routes: str | None = None):
+        config_path = root / "workspace" / "exam.yaml"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        if bad_config:
+            config_path.write_text("not: [valid", encoding="utf-8")
+        else:
+            shutil.copyfile(CONFIG_MINIMAL, config_path)
+        registry = _registry_for_cli_defaults(
+            root / "workspace", config="exam.yaml", routes=routes,
+        )
+        return registry, config_path
+
+    def test_both_commands_use_registered_config_and_explicit_config_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            registry, _ = self._workspace(root)
+            valid_config = root / "override.yaml"
+            shutil.copyfile(CONFIG_MINIMAL, valid_config)
+            calls = (
+                run_ky_at(root, "preflight", "--workspace", str(registry), "--json",
+                          "--date", "2026-09-12"),
+                run_ky_at(root, "preflight", "--workspace", str(registry), "--config",
+                          str(valid_config), "--json", "--date", "2026-09-12"),
+                run_ky_at(root, "snapshot", "--workspace", str(registry), "--json",
+                          "--date", "2026-09-12", "--vocab-db", str(root / "missing.sqlite")),
+                run_ky_at(root, "snapshot", "--workspace", str(registry), "--config",
+                          str(valid_config), "--json", "--date", "2026-09-12",
+                          "--vocab-db", str(root / "missing.sqlite")),
+            )
+        for result in calls:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            registry, _ = self._workspace(root, bad_config=True)
+            for command in ("preflight", "snapshot"):
+                args = [command, "--workspace", str(registry), "--config",
+                        str(CONFIG_MINIMAL), "--date", "2026-09-12", "--json"]
+                if command == "snapshot":
+                    args.extend(("--vocab-db", str(root / "missing.sqlite")))
+                result = run_ky_at(root, *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_registered_config_failures_are_contract_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            missing = _registry_for_cli_defaults(root / "missing", config=None, routes=None)
+            absent_config, _ = self._workspace(root / "absent", routes=None)
+            (root / "absent" / "workspace" / "exam.yaml").unlink()
+            invalid_config, _ = self._workspace(root / "invalid", bad_config=True)
+            no_registry = root / "missing-registry.yaml"
+            invalid_registry = root / "invalid-registry.yaml"
+            invalid_registry.write_text("schema_version: false\r\n", encoding="utf-8")
+            cases = (
+                ("missing registration", no_registry, []),
+                ("invalid registry", invalid_registry, []),
+                ("missing settings key", missing, []),
+                ("missing config file", absent_config, []),
+                ("invalid config", invalid_config, []),
+            )
+            for command in ("preflight", "snapshot"):
+                for label, registry, extra in cases:
+                    with self.subTest(command=command, failure=label):
+                        args = [command, "--workspace", str(registry), "--json", *extra]
+                        if command == "preflight":
+                            args.extend(("--date", "2026-09-12"))
+                        else:
+                            args.extend(("--date", "2026-09-12", "--vocab-db",
+                                         str(root / "missing.sqlite")))
+                        result = run_ky_at(root, *args)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertTrue(result.stderr.startswith("contract violation:"),
+                                        result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+
+    def test_commands_load_workspace_once_and_leave_files_unchanged(self) -> None:
+        from ky.__main__ import _preflight_main, snapshot_main
+
+        for command, entrypoint in (
+            ("preflight", _preflight_main),
+            ("snapshot", snapshot_main),
+        ):
+            for bad_config, expected in ((False, 0), (True, 2)):
+                with self.subTest(command=command, bad_config=bad_config), \
+                        tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    registry, _ = self._workspace(root, bad_config=bad_config)
+                    before = _tree_files(root / "workspace")
+                    args = ["--workspace", str(registry), "--json", "--date", "2026-09-12"]
+                    if command == "snapshot":
+                        args.extend(("--vocab-db", str(root / "missing.sqlite")))
+
+                    import ky.__main__ as cli
+
+                    with patch.object(cli, "load_workspace", wraps=load_workspace) as loaded:
+                        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                            status = entrypoint(args)
+
+                    self.assertEqual(status, expected)
+                    self.assertEqual(loaded.call_count, 1)
+                    self.assertEqual(before, _tree_files(root / "workspace"))
+
+    def _route_workspace(self, root: Path):
+        from ky.storage.review_shards import ReviewShardStore
+        from ky.plan_store.route import RoutePlanStore
+
+        registry, _ = self._workspace(root, routes="data/routes")
+        routes = root / "workspace" / "data" / "routes"
+        ReviewShardStore(root / "workspace" / "data" / "review_queue").write(())
+        config = load_config(CONFIG_MINIMAL)
+        today = date(2026, 9, 12)
+        target = today + timedelta(days=41)
+        start = today - timedelta(days=1)
+        RoutePlanStore(routes).write_route_plan(RoutePlan(
+            route_id="synthetic-route", revision=1, start_date=start,
+            target_exam_date=target, policy_version="test", stage1_input_hash="0" * 64,
+            phases=(Phase(0, start, target, "test", {config.active_subjects()[0].subject_id: 0}),),
+        ))
+        return registry, routes, today, target
+
+    def _snapshot_args(self, root: Path, registry: Path, today: date, *extra: str) -> list[str]:
+        return [
+            "--workspace", str(registry), "--date", today.isoformat(), *extra,
+            "--json", "--vocab-db", str(root / "missing.sqlite"),
+        ]
+
+    def test_snapshot_defaults_to_route_date_once_and_without_writes(self) -> None:
+        from ky.__main__ import snapshot_main
+        from ky.plan_store.route import RoutePlanStore
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            registry, routes, today, target = self._route_workspace(root)
+            before = _tree_files(root / "workspace")
+            original = RoutePlanStore.read_state_sources
+            reads = []
+
+            def counted(store):
+                reads.append(store.root)
+                return original(store)
+
+            output = io.StringIO()
+            with patch.object(RoutePlanStore, "read_state_sources", counted):
+                with redirect_stdout(output):
+                    status = snapshot_main(self._snapshot_args(root, registry, today))
+            self.assertEqual(status, 0)
+            self.assertEqual(reads, [routes])
+            self.assertEqual(
+                json.loads(output.getvalue())["days_to_exam"], (target - today).days,
+            )
+            self.assertEqual(before, _tree_files(root / "workspace"))
+
+
+    def test_snapshot_explicit_date_skips_corrupt_route(self) -> None:
+        from ky.__main__ import snapshot_main
+        from ky.plan_store.route import RoutePlanStore
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            registry, routes, today, target = self._route_workspace(root)
+            override = target + timedelta(days=7)
+            (routes / "route--r1.yaml").write_text("broken: [", encoding="utf-8")
+            output = io.StringIO()
+            with patch.object(RoutePlanStore, "read_state_sources") as read_route:
+                with redirect_stdout(output):
+                    status = snapshot_main(self._snapshot_args(
+                        root, registry, today, "--target-exam-date", override.isoformat(),
+                    ))
+
+        self.assertEqual(status, 0)
+        read_route.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())["days_to_exam"], (override - today).days)
+
+    def test_snapshot_unregistered_and_empty_routes_have_no_date(self) -> None:
+        import yaml as _yaml
+
+        today = date(2026, 9, 12)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            no_routes, _ = self._workspace(root / "no-routes", routes=None)
+            empty, _ = self._workspace(root / "empty", routes="data/routes")
+            empty_routes = root / "empty" / "workspace" / "data" / "routes"
+            empty_routes.mkdir(parents=True)
+            manifest = {"schema_version": 1, "route_id": "synthetic-route", "revisions": []}
+            (empty_routes / "routes_manifest.yaml").write_text(
+                _yaml.safe_dump(manifest), encoding="utf-8",
+            )
+            for registry in (no_routes, empty):
+                result = run_ky_at(root, "snapshot", *self._snapshot_args(
+                    root, registry, today,
+                ))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIsNone(json.loads(result.stdout)["days_to_exam"])
+
+    def test_snapshot_rejects_corrupt_registered_route(self) -> None:
+        today = date(2026, 9, 12)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            registry, _ = self._workspace(root, routes="data/routes")
+            routes = root / "workspace" / "data" / "routes"
+            routes.mkdir()
+            (routes / "routes_manifest.yaml").write_text("invalid: [", encoding="utf-8")
+            result = run_ky_at(root, "snapshot", *self._snapshot_args(root, registry, today))
+
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
 
 
 class DayPlanCliTest(unittest.TestCase):
@@ -1177,7 +1510,7 @@ class DayPlanCliTest(unittest.TestCase):
             "import ky.__main__ as cli\n"
             "import ky.today.record as today_record\n"
             "from ky.models import ContractError\n"
-            "from ky.storage.day_plan_store import StorageError\n"
+            "from ky.file_io.records import StorageError\n"
             "fault = sys.argv[1]\n"
             "if fault == 'freeze':\n"
             "    def fail(*args, **kwargs):\n"

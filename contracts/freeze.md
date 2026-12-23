@@ -16,7 +16,7 @@ This rule affects the threshold only. Below the threshold, expired `scheduled` i
 `unreachable` in M9 and can be replanned manually with `ky resume`; `ky resume` processes them even
 when no latch is active.
 
-M13 stores append-only records under `<state.plans>/freeze/`:
+M27 `FreezeEventStore` (`ky/freeze/event_store.py`) stores append-only records under `<state.plans>/freeze/`:
 
 ```yaml
 schema_version: 1
@@ -45,7 +45,7 @@ available `record` writes no latch and still records, the same tolerance it has 
 questions, and prints “未找到可用的工作区注册表，未检查冻结锁存”. In that case, the manual
 `ky resume` recovery guarantee does not apply because no freeze latch was checked or recorded.
 `submit` is rejected. The
-gate runs on the parsed `DayPlan` passed to M13 and again on its temporary-file reread, after
+gate runs on the parsed `DayPlan` passed to M11 and again on its temporary-file reread, after
 invariant and availability checks and before each file commit.
 
 Preflight and M19 planner input only read freeze events; they never write them.
@@ -100,7 +100,7 @@ latch (the learner caught up while frozen, or an earlier run wrote the queue but
 resume event with the empty plan and prints “积压已清空，已解除冻结”; a dry run prints that the real
 run would lift it. Otherwise a real run writes the complete queue through
 `ReviewShardStore.write`, then appends a globally sequenced resume event through
-`DayPlanStore.write_resume_record`; that event
+`FreezeEventStore.write_resume_record`; that event
 clears earlier freeze latches on D or earlier. A second run on the same date with no latch and no
 overdue items does not write an event. Existing unproven schema-1 history is rejected by the
 queue writer. Multiple runs may write multiple same-day resume events when a later freeze occurs.
@@ -110,3 +110,24 @@ replaced. If audit writing fails after the queue commit, the replanned queue rem
 freeze latch may remain active; this storage API has no transaction spanning the two stores. The
 failure is reported; running `ky resume` again then finds nothing overdue and, because the latch is
 still active, writes the missing resume record.
+
+### Resume resets read port (M50-A1, 2026-11-10)
+
+`ky.freeze.ResumeReset(day, review_id)` is a frozen data class beside `FreezeEvent`.
+`FreezeEventStore.resume_resets() -> tuple[ResumeReset, ...]` reads the same `freeze/` files as
+`freeze_events()` (same path, sequence, kind and date checks; it reuses that parsing rather than
+copying it) and returns, for every `kind: resume` record, each entry of `resume.items` whose
+`reset_for_relearning` is `true` (the field shape is `resume_plan_to_mapping()`'s), ordered by
+(record day, sequence) and by stored order inside a record. Freeze records are never returned.
+A record without `resume.items` (an older record, or the empty plan of a latch-only resume)
+contributes nothing. An `items` that is not a list, an entry that is not a mapping, a `review_id`
+that is not a non-empty string, or a `reset_for_relearning` that is not a boolean (missing
+included) raises `StorageError` whose path names the record, for example
+`<record path>.resume.items[0].reset_for_relearning`; it is never skipped silently.
+`FreezeEvent`, `freeze_events()` and `DayPlanStateSources` are unchanged. The only consumer is
+M50 round counting (`contracts/question_supply.md`).
+
+Known limitation: because the queue is written before the audit record (previous paragraph), an
+audit write that fails and is repaired by running `ky resume` again adds the empty plan, so the
+reset information of the first run is lost. M50 covers this with its fallback: a queue item whose
+`schedule.repetitions == 0` is always round 1.

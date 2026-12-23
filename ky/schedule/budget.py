@@ -3,7 +3,7 @@
 See ``contracts/route_plan.md``, ``contracts/availability.md`` and ``contracts/timetable.md`` §6.
 Public interfaces: :class:`DayBudget`, :class:`PacingInitial`, :func:`daily_base_minutes`,
 :func:`resolve_day_budget`, :func:`hard_review_cap_minutes`, :func:`allocate_new_content`,
-and :func:`idle_minutes`.
+:func:`proportional_split` (``contracts/config.md`` §5), and :func:`idle_minutes`.
 
 Everything here is pure: no file access, no clock, no randomness. The same
 inputs always produce the same outputs, which is what makes the daily plan
@@ -206,7 +206,7 @@ class SubjectAllocation:
         return self.floor_minutes > 0 and self.minutes == self.floor_minutes
 
 
-def _proportional_split(minutes: int, weights: dict[str, float]) -> dict[str, int]:
+def proportional_split(minutes: int, weights: dict[str, float]) -> dict[str, int]:
     """Largest-remainder split of ``minutes`` across ``weights``.
 
     The result sums to ``minutes`` exactly, for any ``minutes`` and any
@@ -301,7 +301,7 @@ def allocate_new_content(
         floor_total = 0
 
     remainder = new_content_minutes - floor_total
-    extra = _proportional_split(remainder, weights) if remainder > 0 else {k: 0 for k in floors}
+    extra = proportional_split(remainder, weights) if remainder > 0 else {k: 0 for k in floors}
 
     return tuple(
         SubjectAllocation(

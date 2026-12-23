@@ -3,7 +3,8 @@
 Public interface: :func:`assess_freeze` derives whether queued or scheduled overdue work
 reaches the configured multi-day review capacity or has an active latch;
 :func:`latch_active` resolves append-only freeze/resume records;
-:func:`freeze_to_mapping` is the only frozen JSON payload shape.
+:func:`freeze_to_mapping` is the only frozen JSON payload shape; :class:`ResumeReset` is the
+read shape of ``FreezeEventStore.resume_resets()`` (M50-A1).
 """
 
 from __future__ import annotations
@@ -45,6 +46,14 @@ class FreezeEvent:
     sequence: int
     kind: Literal["freeze", "resume"]
     day: date
+
+
+@dataclass(frozen=True)
+class ResumeReset:
+    """One review item a resume record reset for relearning (M50 round counting, D11)."""
+
+    day: date
+    review_id: str
 
 
 def unresolved_freezes(events: Sequence[FreezeEvent]) -> tuple[FreezeEvent, ...]:

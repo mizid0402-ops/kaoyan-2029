@@ -99,6 +99,24 @@ The output is a JSON object with four fields:
 node; `spread` counts distributions with more than one node. The JSON object
 shape and existing field names remain stable for consumers.
 
+## 单卷归属
+
+The M6 functions in `ky.exam.topic_weights` work on loaded documents, without file I/O:
+
+- `distributions_from_weights(weights)` reads `per_question` from the loaded topic weights
+  document and keys each distribution by `(subject, year, paper_source, number)`. A key
+  without a source denotes `national`; question-number padding is ignored.
+- `distribution_argmax(distribution)` returns the first node with the maximum weight in
+  source order. `distribution_rejection(distribution)` returns a reason for refusing empty,
+  invalid-weight or out-of-tolerance distributions, otherwise `None`. The sum tolerance
+  `WEIGHT_SUM_TOLERANCE` is `0.005`, shared with the exam-index verifier.
+- `apply_distributions_to_index(index, distributions)` updates one index dictionary in
+  place, including a draft that is not registered. It transcribes valid weights without
+  renormalizing them; the status is `assigned_multi_model` for one node and
+  `assigned_unreviewed` otherwise. Missing and rejected entries are left alone. The result
+  contains `data` (the same index), counters `written`, `unchanged`, `single`, `spread`,
+  and lists `missing` (question IDs) and `rejected` (question ID and reason pairs).
+
 ## CLI
 
 `py -3.12 tools/aggregate_topic_weights.py --check` recomputes the artifact

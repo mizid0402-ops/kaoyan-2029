@@ -55,7 +55,7 @@
 | `notes` | 字符串列表，可空；给人看，不参与哈希、不影响 apply |
 
 - 未知字段、重复键拒绝。
-- `<hash12>` = `{schema_version, kind, source, semester}` 经 `semester_to_mapping` 规范化后，按 M19 `canonical_json_bytes` 求 SHA-256 的前 12 位。
+- `<hash12>` = `{schema_version, kind, source, semester}` 经 `semester_to_mapping` 规范化后，按 M13 `canonical_json_bytes` 求 SHA-256 的前 12 位。
 - **导入器生成时**：`courses` 按 `(weekday, first_period, last_period, name)` 升序构造，`exceptions` 为空。
   实际的停课、调课由 ics 里的逐次出现直接体现为课程周次或另一条课程，不生成 M18 例外（sol 225 §二）。
   用户在暂存文件里手工加的合法例外，`restage` 与 `apply` 原样保留。
@@ -119,7 +119,7 @@
 6. 写入顺序（sol 225 R6）：
    1. 备份：把第 2 步读到的原始字节发布为同目录 `<主文件名去扩展名>.previous-<该字节 sha256 前 12 位>.yaml`（临时文件 + `os.link`）。
       同名已存在且字节相同 → 跳过；字节不同 → 违约，不替换主文件。
-   2. 用 `ky/storage/atomic.replace_bytes` 替换主文件。
+   2. 用 `ky/file_io/atomic.replace_bytes` 替换主文件。
    - 备份前中断：主文件不变。备份后、替换前中断：主文件不变，备份完整，重跑即可。替换后中断：主文件已是新版、备份在；重跑走第 4 步"已应用"。
    - I/O 错误转为契约错误（退出 2），不产生 traceback。
 

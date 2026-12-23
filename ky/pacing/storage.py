@@ -17,7 +17,7 @@ from typing import Any, Mapping
 import yaml
 
 from ky.models import ContractError, load_yaml_text
-from ky.planner.port import canonical_json_bytes
+from ky.file_io.canonical_json import canonical_json_bytes
 
 
 def report_path(plans_root: str | Path, cycle_end: str) -> Path:

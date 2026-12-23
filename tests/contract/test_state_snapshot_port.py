@@ -20,7 +20,7 @@ from ky.knowledge import load_knowledge_points
 from ky.schedule.completion import CompletionEvent, VocabProgress
 from ky.schedule.state_snapshot import build_snapshot
 from ky.schedule.vocab_channel import remaining_pool
-from ky.storage.day_plan_store import DayPlanStore
+from ky.schedule.completion_store import CompletionStore
 from ky.workspace import WORKSPACE_ENV, WORKSPACE_FILENAME, load_workspace
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -86,7 +86,7 @@ class StateSnapshotWorkspacePortTests(unittest.TestCase):
             db = root / "vocabulary.sqlite"
             shutil.copyfile(REPOSITORY_WORKSPACE.require("reference.vocabulary_db"), db)
             plans = root / "state" / "plans"
-            store = DayPlanStore(plans)
+            store = CompletionStore(plans)
             words = ("abate", "abdicate")
             store.write_completion_event(CompletionEvent(
                 day=TODAY,

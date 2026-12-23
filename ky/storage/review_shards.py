@@ -1,7 +1,9 @@
-"""M13 deterministic bounded shards; see ``contracts/state_sources.md``.
+"""M65 复习队列存储（复习与掌握·复习排程）。
 
-Public read interfaces include ``ReviewShardStore.load()`` and
-``ReviewShardStore.read_state_sources()``.
+Deterministic bounded shards; see ``contracts/state_sources.md``.
+
+Public interfaces include ``ReviewShardStore.load()``, ``read_state_sources()``,
+``write()``, ``observe_item()`` and ``apply_item()``.
 
 The manifest is the only visible commit point.  New shard files are written
 under versioned names before the manifest is replaced.  Consequently a failed
@@ -21,7 +23,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 try:
     import yaml
@@ -61,6 +63,7 @@ DEFAULT_SHARD_SIZE = 250
 DEFAULT_BUCKET_COUNT = 16
 MANIFEST_NAME = "manifest.yaml"
 _SHARD_NAME = re.compile(r"^[A-Za-z0-9_-]+--b[0-9]{2}--[0-9]{4}--v[0-9]+\.yaml$")
+_LEGACY_HISTORY_ERROR = "schema-1 queue has reviewed items; call upgrade_legacy_queue first"
 
 
 class StorageError(ContractError):
@@ -85,6 +88,11 @@ def _string(value: Any, path: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise StorageError("expected a non-empty string", path)
     return value
+
+
+def _completion_id_set(completion_ids: Iterable[str]) -> frozenset[str]:
+    return frozenset(_string(value, f"completion_ids[{index}]")
+                     for index, value in enumerate(completion_ids))
 
 
 def _unknown(node: Mapping[str, Any], allowed: set[str], path: str) -> None:
@@ -286,6 +294,30 @@ class _CommitPlan:
     changed: tuple[str, ...]
     previous_for_report: dict[str, str]
     new_for_report: dict[str, str | None]
+
+
+@dataclass(frozen=True)
+class _ItemState:
+    """One review item as the current manifest shows it, plus the shards read to find it."""
+
+    manifest: Manifest | None
+    bucket: int
+    loaded: dict[str, tuple[ReviewItem, ...]]
+    current: ReviewItem | None
+    completion_ids: frozenset[str]
+
+    def match(
+        self, after: ReviewItem, before: ReviewItem | None, ids: frozenset[str],
+    ) -> Literal["before", "after", "other"]:
+        if self.current is not None and self.current.subject_id != after.subject_id:
+            return "other"
+        current = None if self.current is None else _item_mapping(self.current)
+        if current == _item_mapping(after) and ids <= self.completion_ids:
+            return "after"
+        expected = None if before is None else _item_mapping(before)
+        if current == expected and ids.isdisjoint(self.completion_ids):
+            return "before"
+        return "other"
 
 
 @dataclass(frozen=True)
@@ -637,18 +669,125 @@ class ReviewShardStore:
     ) -> WriteReport:
         if source_state is None and self.has_unproven_legacy_history():
             raise StorageError(
-                "schema-1 queue has reviewed items; call upgrade_legacy_queue first",
-                "calculated_completion_ids",
+                _LEGACY_HISTORY_ERROR, "calculated_completion_ids",
             )
         if source_state is not None and (
             source_state.schema_version == 1
             and any(item.last_reviewed_on is not None for item in source_state.items)
         ):
             raise StorageError(
-                "schema-1 queue has reviewed items; call upgrade_legacy_queue first",
-                "calculated_completion_ids",
+                _LEGACY_HISTORY_ERROR, "calculated_completion_ids",
             )
         return self._commit(items, calculated_completion_ids, source_state=source_state)
+
+    def observe_item(
+        self, after: ReviewItem, *, before: ReviewItem | None, completion_ids: Iterable[str] = (),
+    ) -> Literal["before", "after", "other"]:
+        """Classify one item and its completion IDs against the current manifest."""
+        ids = _completion_id_set(completion_ids)
+        return self._read_item_state(after.review_id).match(after, before, ids)
+
+    def apply_item(
+        self, after: ReviewItem, *, before: ReviewItem | None, completion_ids: Iterable[str] = (),
+    ) -> Literal["already", "applied"]:
+        """Publish one conditional insert or replacement and its completion IDs."""
+        ids = _completion_id_set(completion_ids)
+        state = self._read_item_state(after.review_id)
+        match = state.match(after, before, ids)
+        if match == "after":
+            return "already"
+        if match != "before":
+            self._raise_item_conflict(after, state, ids)
+        self._commit_item(after, state, ids)
+        return "applied"
+
+    def _read_landing_shard(
+        self, descriptor: ShardDescriptor, bucket_count: int,
+    ) -> tuple[ReviewItem, ...]:
+        path = self.root / descriptor.path
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise StorageError(str(exc), path.as_posix()) from exc
+        return _load_shard_bytes(data, path, descriptor, bucket_count=bucket_count)
+
+    def _read_item_state(self, review_id: str) -> _ItemState:
+        try:
+            data = self.manifest_path.read_bytes()
+        except FileNotFoundError:
+            if self.root.exists() and not self.root.is_dir():
+                raise StorageError("store root is not a directory", self.root.as_posix())
+            return _ItemState(None, _bucket(review_id, self.bucket_count), {}, None, frozenset())
+        except OSError as exc:
+            raise StorageError(str(exc), self.manifest_path.as_posix()) from exc
+        manifest = _manifest_from_bytes(data, self.manifest_path)
+        bucket = _bucket(review_id, manifest.bucket_count)
+        loaded: dict[str, tuple[ReviewItem, ...]] = {}
+        current = None
+        for descriptor in manifest.shards:
+            hit = (descriptor.bucket == bucket
+                   and descriptor.min_review_id <= review_id <= descriptor.max_review_id)
+            # In schema 1 only the items can tell us whether replay history was lost.
+            if not hit and manifest.schema_version != 1:
+                continue
+            items = self._read_landing_shard(descriptor, manifest.bucket_count)
+            loaded[descriptor.path] = items
+            if manifest.schema_version == 1 and any(
+                item.last_reviewed_on is not None for item in items
+            ):
+                raise StorageError(_LEGACY_HISTORY_ERROR, "calculated_completion_ids")
+            if not hit:
+                continue
+            match = next((item for item in items if item.review_id == review_id), None)
+            if match is None:
+                continue
+            if current is not None:
+                raise StorageError(f"duplicate review_id {review_id!r}", descriptor.path)
+            current = match
+        return _ItemState(manifest, bucket, loaded, current,
+                          frozenset(manifest.calculated_completion_ids))
+
+    def _raise_item_conflict(
+        self, after: ReviewItem, state: _ItemState, ids: frozenset[str],
+    ) -> None:
+        if state.current is None:
+            observed = "item missing"
+        elif state.current.subject_id != after.subject_id:
+            observed = f"item belongs to subject {state.current.subject_id!r}"
+        elif _item_mapping(state.current) == _item_mapping(after):
+            observed = "item matches after"
+        else:
+            observed = f"item present at revision {state.current.revision}"
+        present = len(ids & state.completion_ids)
+        raise StorageError(
+            f"review item {after.review_id!r}: observed {observed}; "
+            f"{present} of {len(ids)} requested completion IDs present; cannot apply",
+            self.manifest_path.as_posix(),
+        )
+
+    def _commit_item(self, after: ReviewItem, state: _ItemState, ids: frozenset[str]) -> None:
+        manifest = state.manifest
+        shard_size = manifest.shard_size if manifest else self.shard_size
+        bucket_count = manifest.bucket_count if manifest else self.bucket_count
+        old_groups: dict[str, tuple[ReviewItem, ...]] = {}
+        retained: list[ShardDescriptor] = []
+        group: list[ReviewItem] = [after]
+        for descriptor in manifest.shards if manifest else ():
+            if (descriptor.subject_id, descriptor.bucket) != (after.subject_id, state.bucket):
+                retained.append(descriptor)
+                continue
+            items = state.loaded.get(descriptor.path)
+            if items is None:
+                items = self._read_landing_shard(descriptor, bucket_count)
+            old_groups[descriptor.path] = items
+            group.extend(item for item in items if item.review_id != after.review_id)
+        new_groups = partition_review_items(group, shard_size=shard_size, bucket_count=bucket_count)
+        plan = self._prepare_commit_plan(
+            new_groups, old_groups, tuple(sorted(state.completion_ids | ids)),
+            manifest.manifest_version + 1 if manifest else 1,
+            shard_size=shard_size, bucket_count=bucket_count, retained=retained,
+        )
+        self._publish_commit(plan)
 
     def _commit(
         self,
@@ -676,6 +815,7 @@ class ReviewShardStore:
         version = (old_manifest.manifest_version + 1) if old_manifest else 1
         plan = self._prepare_commit_plan(
             new_groups, old_groups, completion_ids, version,
+            shard_size=self.shard_size, bucket_count=self.bucket_count, retained=(),
         )
         return self._publish_commit(plan)
 
@@ -704,12 +844,16 @@ class ReviewShardStore:
         old_groups: Mapping[str, tuple[ReviewItem, ...]],
         completion_ids: tuple[str, ...],
         version: int,
+        *,
+        shard_size: int,
+        bucket_count: int,
+        retained: Sequence[ShardDescriptor],
     ) -> _CommitPlan:
         previous_by_key = {
             Path(path).name.rsplit("--v", 1)[0]: (path, group)
             for path, group in old_groups.items()
         }
-        descriptors: list[ShardDescriptor] = []
+        descriptors = list(retained)
         pending: list[tuple[Path, Path, bytes]] = []
         changed: list[str] = []
         previous_for_report: dict[str, str] = {}
@@ -728,7 +872,7 @@ class ReviewShardStore:
                 if previous is not None:
                     previous_for_report[key] = _sha256(_shard_bytes(previous[1]))
                 new_for_report[key] = digest
-            bucket = _bucket(group[0].review_id, self.bucket_count)
+            bucket = _bucket(group[0].review_id, bucket_count)
             descriptors.append(ShardDescriptor(
                 rel_path, digest, len(group), group[0].subject_id, bucket,
                 group[0].review_id, group[-1].review_id,
@@ -740,7 +884,7 @@ class ReviewShardStore:
 
         descriptors.sort(key=lambda descriptor: descriptor.path)
         manifest, manifest_data = self._build_commit_manifest(
-            descriptors, completion_ids, version,
+            descriptors, completion_ids, version, shard_size, bucket_count,
         )
         return _CommitPlan(
             manifest=manifest,
@@ -757,18 +901,20 @@ class ReviewShardStore:
         descriptors: Sequence[ShardDescriptor],
         completion_ids: tuple[str, ...],
         version: int,
+        shard_size: int,
+        bucket_count: int,
     ) -> tuple[Manifest, bytes]:
         payload = {
             "schema_version": MANIFEST_SCHEMA_VERSION,
             "manifest_version": version,
-            "shard_size": self.shard_size,
-            "bucket_count": self.bucket_count,
+            "shard_size": shard_size,
+            "bucket_count": bucket_count,
             "shards": [descriptor.as_mapping() for descriptor in descriptors],
             "calculated_completion_ids": list(completion_ids),
         }
         manifest_hash = _sha256(_canonical_manifest_payload(payload))
         manifest = Manifest(
-            MANIFEST_SCHEMA_VERSION, version, self.shard_size, self.bucket_count,
+            MANIFEST_SCHEMA_VERSION, version, shard_size, bucket_count,
             tuple(descriptors), tuple(completion_ids), manifest_hash
         )
         manifest_data = _yaml_bytes(manifest.as_mapping())

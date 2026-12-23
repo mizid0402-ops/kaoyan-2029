@@ -1,10 +1,11 @@
 """Regression locks for round-38 residual A: a CompletionEvent must actually advance the review
 queue, not just get recorded as a historical fact.
 
-Round-37 built ``advance_review_item`` (the pure function) and ``DayPlanStore.write_completion_event``
+Round-37 built ``advance_review_item`` (the pure function) and
+``CompletionStore.write_completion_event``
 (the historical record) but never connected them to ``ReviewShardStore`` -- so the queue stayed
 dead and ``review_clip.select_daily_reviews`` kept operating as if nothing was ever completed.
-``ky.storage.day_plan_store.advance_review_queue`` is the missing wire; these tests prove it
+``ky.schedule.queue_advance.advance_review_queue`` is the missing wire; these tests prove it
 actually moves the queue, not just that the underlying pure function returns the right value.
 """
 
@@ -22,12 +23,9 @@ import yaml
 
 from ky.models import validate_review_item
 from ky.schedule.completion import CompletionEvent, LadderSm2Algorithm, ReviewCompletion
-from ky.storage.day_plan_store import (
-    StorageError,
-    advance_review_queue,
-    preflight_review_queue,
-    upgrade_legacy_queue,
-)
+from ky.file_io.records import StorageError
+from ky.schedule.queue_advance import advance_review_queue, preflight_review_queue
+from ky.storage.review_shards import upgrade_legacy_queue
 from ky.storage.review_shards import ReviewShardStore
 from ky.storage.review_shards import StorageError as ReviewStorageError
 

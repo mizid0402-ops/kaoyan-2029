@@ -1,24 +1,34 @@
-# Public framework demo. Replace these registrations with your own local inputs.
+# Public framework demo workspace.
+# Replace these registrations with your own local inputs or add kaoyan.workspace.local.yaml.
 schema_version: 2
+
 subjects:
   demo: {name: 示例科目, tree_grammar: flat}
+
 reference:
+  module_catalog: docs/modules.workspace.json
   knowledge_trees: {}
   exam_indexes: {}
   paper_shapes: {}
   topic_weights: local-inputs/topic_weights.json
   vocabulary_db: local-inputs/vocabulary.sqlite
   ledger: local-inputs/materials.yaml
+
 supplementary: {}
+
 materials:
   raw_root: local-inputs/raw
+
 products:
   charts: outputs/charts
+
 settings:
   exam_config: examples/demo/config.yaml
+
 state:
   review_queue: state/review_queue
   plans: state/plans
   routes: state/routes
+
 staging: staging
 projection: state/projection.sqlite

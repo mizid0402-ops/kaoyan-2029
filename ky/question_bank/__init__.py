@@ -1,12 +1,13 @@
 """M31 adapted-question bank ports from ``contracts/question_bank.md``.
 
-Public interfaces: :func:`validate_question`, :func:`load_question_bank`,
-:func:`append_question`, :func:`retire_question`, :func:`select_adapted_question`,
-:func:`question_ref`, :func:`question_id_from_ref`, and the adapted-input
+Public interfaces: ``DIFFICULTIES`` (M50-A1 level names), :func:`validate_question`,
+:func:`load_question_bank`, :func:`append_question`, :func:`retire_question`,
+:func:`select_adapted_question`, :func:`question_ref`, :func:`question_id_from_ref`, and the adapted-input
 creation and staged-submission functions.
 """
 
 from .port import (
+    DIFFICULTIES,
     append_question,
     adapted_question_input_data,
     adapted_question_group_all_retired,
@@ -21,6 +22,7 @@ from .port import (
 )
 
 __all__ = [
+    "DIFFICULTIES",
     "append_question",
     "adapted_question_input_data",
     "adapted_question_group_all_retired",

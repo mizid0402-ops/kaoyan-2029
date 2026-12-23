@@ -49,3 +49,14 @@ notes: <可选：给用户看的话，不产生任何效果>
 - 每条 `rationale` 都要引用输入包里**真实存在**的字段路径；引用不存在的路径，方案会被拒绝。
 - 调整幅度宁小勿大：一次改动能解释清楚为止。没有把握时维持现状，在 `notes` 写明还想看什么数据。
 - 不要写任何个人身份信息；不要复述课程名或学校名。
+
+## 自然语言与接入诊断依据（M34/M35）
+
+若输入有 `learning_context`，原文是独立依据：持续疲劳可减少下一阶段数量，
+具体困难应调整补练内容，兴趣或偏好可调整次序。没有格式化统计也应处理，
+不把原文描述改写成 FSRS 历史或已掌握。已确认阶段数量不能当作当天必须完成的数量。
+为每条笔记在提案顶层写 `learning_response`，每行字段
+`{note_id, decision: adjust|retain|clarify, reason, evidence_quote}`，引用原文说明处理。
+有诊断 `self_study_text` 时写 `diagnostic_response`，字段
+`{session_id, decision, reason, evidence_quote}`。保留安排也要给具体原因。
+常规 rationale 仍引用原来的 report 指标，原话的处理通过这两个扩展字段表达。

@@ -19,7 +19,7 @@ from typing import Mapping
 import yaml
 
 from ky.models import ContractError
-from ky.planner.port import canonical_json_bytes
+from ky.file_io.canonical_json import canonical_json_bytes
 from ky.timetable import Semester, semester_from_mapping, semester_to_mapping
 from ky.timetable_io.isolation import Isolation, check_isolated_path
 from ky.workspace import Workspace

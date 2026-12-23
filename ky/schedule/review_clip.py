@@ -1,8 +1,8 @@
 """M9 deterministic review selection and capacity clipping.
 
 See ``contracts/review_clip.md`` and ``contracts/route_plan.md``.
-Public interfaces: :class:`ClipResult`,
-:func:`select_daily_reviews`, and :func:`preflight_to_mapping`.
+Public ports: :class:`ReviewPolicy`, :class:`ClipResult`,
+:func:`rank_due_reviews`, :func:`select_daily_reviews`, and :func:`preflight_to_mapping`.
 
 This is the module that decides, out of every review item that is due today,
 which ones actually fit inside one day's 120-minute budget.
@@ -40,6 +40,7 @@ from ky.schedule.budget import SubjectAllocation, hard_review_cap_minutes
 __all__ = [
     "ReviewPolicy",
     "ClipResult",
+    "rank_due_reviews",
     "select_daily_reviews",
     "preflight_to_mapping",
 ]
@@ -221,7 +222,7 @@ def _deficit_ratio(
 
     ``subject_id`` is guaranteed to exist by the
     ``validate_items_against_config`` call at the top of
-    ``select_daily_reviews``, so an unknown subject here would be a real
+    ``rank_due_reviews``, so an unknown subject here would be a real
     programming error and must raise, not be swallowed into "no opinion".
     """
     weight = config.subject(subject_id).weight
@@ -302,7 +303,7 @@ def _select_urgent_quota_overflow(
 
 
 def _select_with_subject_quotas(
-    ranked: list[ReviewItem],
+    ranked: Sequence[ReviewItem],
     quotas: Mapping[str, int],
     *,
     hard_cap: int,
@@ -369,7 +370,7 @@ def _daily_review_capacity(
 
 
 def _select_without_subject_quotas(
-    ranked: list[ReviewItem],
+    ranked: Sequence[ReviewItem],
     *,
     soft_target: int,
     hard_cap: int,
@@ -458,6 +459,20 @@ def _assert_review_accounting(items: Sequence[ReviewItem], today: date, result: 
         )
 
 
+def rank_due_reviews(
+    config: KaoyanConfig,
+    items: Sequence[ReviewItem],
+    today: date,
+    *,
+    seven_day_usage: Mapping[str, int] | None = None,
+) -> tuple[ReviewItem, ...]:
+    """Rank queued, due reviews without making a capacity decision."""
+    validate_items_against_config(config, items)
+    usage = dict(seven_day_usage or {})
+    due = (item for item in items if item.is_due(today))
+    return tuple(sorted(due, key=lambda item: _sort_key(item, today, config, usage)))
+
+
 def select_daily_reviews(
     config: KaoyanConfig,
     items: tuple[ReviewItem, ...] | list[ReviewItem],
@@ -469,8 +484,7 @@ def select_daily_reviews(
     subject_review_quotas: Mapping[str, int] | None = None,
 ) -> ClipResult:
     """Choose due reviews under capacity and account for all visible items."""
-    validate_items_against_config(config, items)
-    usage = dict(seven_day_usage or {})
+    ranked = rank_due_reviews(config, items, today, seven_day_usage=seven_day_usage)
     active_policy = policy or ReviewPolicy()
     if daily_minutes_override is not None and daily_minutes_override < 0:
         raise ValueError(
@@ -484,8 +498,6 @@ def select_daily_reviews(
     soft_target, hard_cap, unschedulable_cap = _daily_review_capacity(
         config, total, subject_review_quotas
     )
-    due = [item for item in items if item.is_due(today)]
-    ranked = sorted(due, key=lambda item: _sort_key(item, today, config, usage))
     subject_used: dict[str, int] = {}
     if subject_review_quotas is not None:
         selected, deferred, unschedulable, subject_used = _select_with_subject_quotas(

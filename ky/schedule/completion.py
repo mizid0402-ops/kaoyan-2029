@@ -13,7 +13,7 @@ still looks, to ``review_clip.select_daily_reviews``, exactly like it was never 
 
 This module is that missing half. Per the user's decision (round-37 §6), it lives inside the
 "AI-assigned study" surface -- the day-plan submit/completion-record pair -- rather than as its
-own subsystem; ``ky.storage.day_plan_store`` is where a :class:`CompletionEvent` gets persisted.
+own subsystem; ``ky.schedule.completion_store`` is where a :class:`CompletionEvent` gets persisted.
 
 Two things this module is careful to keep separate, because conflating them was the second gap
 the audit found:
@@ -56,7 +56,10 @@ __all__ = [
 _BOOTSTRAP_LADDER_DAYS = (1, 2, 4, 7, 15)
 _PASSING_QUALITY = 3  # SM-2 convention: quality >= 3 is a "remembered" recall.
 _VALID_OUTCOMES = frozenset({"correct", "partial", "incorrect"})
-_OUTCOME_CHECKS = frozenset({"past_question", "exercise", "recall_vs_notes"})
+# Checks that carry an outcome. ``assumed`` is the V3 default completion (round-321 design doc
+# §2.3): M45 submit records it for review items the learner did not explicitly mark. It advances
+# by the same outcome mapping as an anchored check; only mastery (M30, V4) ignores it.
+_OUTCOME_CHECKS = frozenset({"past_question", "exercise", "recall_vs_notes", "assumed"})
 
 
 class CompletionError(ValueError):
@@ -441,8 +444,10 @@ def _parse_v2_review(
     check = node.get("check")
     valid_checks = _OUTCOME_CHECKS | {"none"}
     if not isinstance(check, str) or check not in valid_checks:
-        raise CompletionError("check must be past_question, exercise, recall_vs_notes, or none",
-                              f"{path}.check")
+        raise CompletionError(
+            "check must be past_question, exercise, recall_vs_notes, assumed, or none",
+            f"{path}.check",
+        )
     outcome = node.get("outcome")
     if check == "none" and "outcome" in node:
         raise CompletionError("outcome must be omitted when check is none", f"{path}.outcome")

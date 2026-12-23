@@ -21,6 +21,9 @@ __all__ = ["FsrsAlgorithm"]
 
 _RATINGS = {"correct": Rating.Good, "partial": Rating.Hard, "incorrect": Rating.Again}
 _QUALITY = {"correct": 4, "partial": 3, "incorrect": 1}
+# Same outcome-bearing checks as ky.schedule.completion: ``assumed`` is the V3 default completion
+# and is rated exactly like an anchored check (round-321 design doc §2.3).
+_OUTCOME_CHECKS = frozenset({"past_question", "exercise", "recall_vs_notes", "assumed"})
 
 
 class FsrsAlgorithm:
@@ -46,9 +49,7 @@ class FsrsAlgorithm:
             if completion.outcome is not None:
                 raise CompletionError("outcome must be omitted when check is none", "outcome")
             return None
-        if not isinstance(completion.check, str) or completion.check not in {
-            "past_question", "exercise", "recall_vs_notes"
-        }:
+        if not isinstance(completion.check, str) or completion.check not in _OUTCOME_CHECKS:
             raise CompletionError(f"unknown check {completion.check!r}", "check")
         if not isinstance(completion.outcome, str) or completion.outcome not in _QUALITY:
             raise CompletionError("outcome must be correct, partial, or incorrect", "outcome")

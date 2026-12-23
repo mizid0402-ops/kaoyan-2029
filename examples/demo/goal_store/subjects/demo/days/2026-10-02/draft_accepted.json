@@ -1,0 +1,53 @@
+{
+  "plan_id": "demo:2026-10-02:g@demo-r1:l@demo-r1:stage-1",
+  "items": [
+    {
+      "requirement_id": "demo.req.binary-search-bounds",
+      "variant_id": "demo-v2",
+      "lesson_blocks": [
+        {
+          "id": "concept",
+          "content": "查找“最后一个 <= target”等价于先找“第一个 > target”的位置 pos，再取 pos - 1。复用同一套左闭右开不变式可以避免记多套易混淆模板。"
+        },
+        {
+          "id": "principle",
+          "content": "以条件 a[mid] <= target 向右推进 lo = mid + 1，否则 hi = mid。退出时 pos = lo 是首个严格大于 target 的下标；若 pos == 0 表示不存在满足条件的元素，否则答案在 pos - 1。"
+        },
+        {
+          "id": "worked_example",
+          "content": "合成示例：a = [2, 4, 4, 7, 9]，target = 4。\n找首个 > 4：区间依次为 [0, 5) -> [3, 5) -> [3, 4) -> [3, 3)，得到 pos = 3，因此最后一个 <= 4 的下标为 3 - 1 = 2（值为 4）。"
+        },
+        {
+          "id": "transfer_and_pitfalls",
+          "content": "常见误区：直接套用闭区间并写 lo = mid 却仍向下取整，导致区间长度为 2 时死循环。若要写闭区间右偏二分，mid 必须向上取整 (lo + hi + 1) // 2。"
+        }
+      ],
+      "prompt": "当数组 a = [5, 8, 12] 且 target = 3 时，按“先找首个 > target 再减 1”的思路，pos 与最终返回值分别是什么？",
+      "pass_criterion": "指出 pos = 0，减 1 后为 -1，表示数组中没有 <= 3 的元素，并说明访问前必须判空或判 pos > 0。"
+    },
+    {
+      "requirement_id": "demo.req.hash-collision-tradeoff",
+      "variant_id": "demo-v1",
+      "lesson_blocks": [
+        {
+          "id": "concept",
+          "content": "散列表用散列函数把键映射到桶位置；当不同键映射到同一位置时产生冲突。解决冲突主要有两条路：桶外挂链表（拉链法）和表内顺延找空槽（开放定址法）。"
+        },
+        {
+          "id": "principle",
+          "content": "装载因子 alpha = 元素数 / 桶数。拉链法允许 alpha > 1，查找长度随 alpha 线性增长但对删除友好；开放定址法要求 alpha < 1，线性探测易产生一次聚集，随着 alpha 接近 1，探测长度急剧上升，因此常在 alpha 达到阈值时扩容重散列。"
+        },
+        {
+          "id": "worked_example",
+          "content": "合成示例：表长 7，散列函数 h(k) = k mod 7，使用线性探测依次插入 10、17、24。\n- 10 -> 槽 3\n- 17 -> 槽 3 冲突，顺延到槽 4\n- 24 -> 槽 3、4 均冲突，顺延到槽 5\n此时若直接把槽 4 清空，查找 24 会在槽 4 提前判定“不存在”，因此删除需写入墓碑标记（deleted）。"
+        },
+        {
+          "id": "transfer_and_pitfalls",
+          "content": "常见误区：1）认为开放定址法删除只需置空槽位；2）忽略墓碑累积会拉长查找路径，实际实现需在墓碑过多时触发重建或缩扩容。"
+        }
+      ],
+      "prompt": "为何开放定址法删除元素时不能简单将槽位设为“空”，而需要“已删除（墓碑）”状态？它对查找和插入分别有何影响？",
+      "pass_criterion": "说明直接置空会截断后续冲突元素的探测链；查找遇到墓碑必须继续向后探测，而插入可以在确认键不存在后复用首个遇到的墓碑槽位。"
+    }
+  ]
+}

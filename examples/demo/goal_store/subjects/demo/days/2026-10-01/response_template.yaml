@@ -1,0 +1,19 @@
+schema_version: 1
+kind: goal_response
+response_id: resp-2026-10-01
+plan_id: demo:2026-10-01:g@demo-r1:l@demo-r1:stage-1
+subject_id: demo
+day: '2026-10-01'
+graph_id: demo-graph
+graph_revision: demo-r1
+attempts:
+- id: resp-2026-10-01-1
+  requirement_id: demo.req.binary-search-bounds
+  date: '2026-10-01'
+  evidence_source: learner_attempt
+  outcome: '<fill: correct|incorrect|stuck>'
+  hints_used: false
+  variant_id: demo-v1
+  variant_relation: same_pattern
+  in_target_context: true
+  target_id: demo.target.search-basics

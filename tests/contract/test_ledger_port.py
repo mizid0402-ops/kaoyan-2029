@@ -3,8 +3,9 @@
 Pins what the spec states and ``tests/test_ledger.py`` / ``tests/test_ledger_cli.py`` do not:
 the enumerations, document forms, defaults, the complete subject set, exact error paths of
 the rights guards, storage and provenance rules, the three gates, and the ``ky ledger`` exit
-codes, JSON shape, ``--subject`` filter and read-only behaviour. Every ledger is built here in
-a temporary directory; nothing reads the repository's own ledger (D5/D6).
+codes, JSON shape, ``--subject`` filter and read-only behaviour. It also pins the
+§3.6 append write port used by the daily orchestration. Every ledger is built here in a
+temporary directory; nothing reads the repository's own ledger (D5/D6).
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from ky.ledger import (
     VALID_SOURCE_TIERS,
     VALID_STORAGE_MODES,
     LedgerError,
+    append_material,
     evidence_capable_materials,
     integrity_report,
     ledger_summary,
@@ -45,6 +47,7 @@ from ky.ledger import (
 )
 from ky.models import ContractError
 from ky.workspace import WORKSPACE_ENV, WORKSPACE_FILENAME
+from tests.test_ledger import local_material as sample_material
 
 # Fixture subject ids of a temporary registry, not the repository's subjects.
 SUBJECT_A = "alpha"
@@ -53,6 +56,10 @@ SUBJECTS = frozenset({SUBJECT_A, SUBJECT_B})
 ALLOWED = SUBJECTS | LEDGER_SUBJECT_CATEGORIES
 PAYLOAD = b"chapter list\n"
 STORE_PATH = "data/raw/outline.txt"
+
+# The §3.6 write tests reuse the shared fixture in ``tests/test_ledger.py``; its subjects
+# come from that fixture, so no subject id is pinned here.
+SAMPLE_SUBJECTS = frozenset(sample_material()["subjects"]) | LEDGER_SUBJECT_CATEGORIES
 
 
 def local_material(resource_id: str = "res-local", **overrides) -> dict:
@@ -525,6 +532,106 @@ class LedgerCliTest(unittest.TestCase):
             code, _, err = run_cli("--workspace", str(registry), *extra)
             self.assertEqual(code, 0, err)
         self.assertEqual(tree_bytes(self.root), before)
+
+
+class AppendMaterialTest(unittest.TestCase):
+    """§3.6 write port: validate everything first, then replace the file atomically."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def list_ledger(self, entries: list[dict]) -> Path:
+        """A ledger in the list shape, as the repository's ``data/materials.yaml`` is."""
+        path = self.root / "data" / "materials.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump(entries, allow_unicode=True, sort_keys=False),
+                        encoding="utf-8")
+        return path
+
+    def test_append_to_a_list_ledger_keeps_the_shape_and_the_original_entry(self) -> None:
+        existing = sample_material()
+        path = self.list_ledger([existing])
+        material = append_material(path, sample_material(resource_id="res-appended"),
+                                   subject_ids=SAMPLE_SUBJECTS)
+        self.assertEqual(material.resource_id, "res-appended")
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        self.assertIsInstance(document, list)
+        self.assertEqual([entry["resource_id"] for entry in document],
+                         [existing["resource_id"], "res-appended"])
+        self.assertEqual(document[0], existing)
+        reloaded = load_ledger(path, subject_ids=SAMPLE_SUBJECTS)
+        self.assertEqual([m.resource_id for m in reloaded],
+                         [existing["resource_id"], "res-appended"])
+
+    def test_append_to_an_items_mapping_keeps_the_mapping_and_schema_version(self) -> None:
+        existing = sample_material()
+        path = write_ledger(self.root, [existing])
+        append_material(path, sample_material(resource_id="res-appended"),
+                        subject_ids=SAMPLE_SUBJECTS)
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        self.assertEqual(set(document), {"schema_version", "items"})
+        self.assertEqual(document["schema_version"], 1)
+        self.assertEqual([entry["resource_id"] for entry in document["items"]],
+                         [existing["resource_id"], "res-appended"])
+
+    def test_duplicate_resource_id_is_rejected_without_touching_the_file(self) -> None:
+        existing = sample_material()
+        path = self.list_ledger([existing])
+        before = path.read_bytes()
+        with self.assertRaises(ContractError) as ctx:
+            append_material(path, sample_material(), subject_ids=SAMPLE_SUBJECTS)
+        self.assertEqual(ctx.exception.path, f"{path.as_posix()}.items[1].resource_id")
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_invalid_entry_is_rejected_without_touching_the_file(self) -> None:
+        existing = sample_material()
+        path = self.list_ledger([existing])
+        before = path.read_bytes()
+        broken = sample_material(resource_id="res-broken")
+        broken["storage"]["sha256"] = "not-a-digest"
+        with self.assertRaises(ContractError) as ctx:
+            append_material(path, broken, subject_ids=SAMPLE_SUBJECTS)
+        self.assertEqual(ctx.exception.path, f"{path.as_posix()}.items[1].storage.sha256")
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_failed_revalidation_restores_the_original_bytes(self) -> None:
+        existing = sample_material()
+        path = self.list_ledger([existing])
+        before = path.read_bytes()
+        failure = LedgerError("simulated revalidation failure", "items[1].resource_id")
+        with mock.patch("ky.ledger.material.load_ledger", side_effect=failure):
+            with self.assertRaises(ContractError) as ctx:
+                append_material(path, sample_material(resource_id="res-appended"),
+                                subject_ids=SAMPLE_SUBJECTS)
+        self.assertEqual(ctx.exception.path, "items[1].resource_id")
+        self.assertIn("simulated revalidation failure", str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_existing_category_entry_does_not_block_an_append(self) -> None:
+        # subject_ids 只约束新条目；已有 subjects: ["general"] 不该让追加失败
+        # （round-319 T5）。
+        category = sample_material(resource_id="res-category", subjects=["general"])
+        path = self.list_ledger([category])
+        material = append_material(
+            path,
+            sample_material(resource_id="res-appended", subjects=[SUBJECT_A]),
+            subject_ids=frozenset({SUBJECT_A}),
+        )
+        self.assertEqual(material.resource_id, "res-appended")
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        self.assertEqual([entry["resource_id"] for entry in document],
+                         ["res-category", "res-appended"])
+
+    def test_the_new_entry_is_still_limited_to_the_given_subjects(self) -> None:
+        path = self.list_ledger([sample_material()])
+        before = path.read_bytes()
+        category = sample_material(resource_id="res-category", subjects=["general"])
+        with self.assertRaises(ContractError) as ctx:
+            append_material(path, category, subject_ids=frozenset({SUBJECT_A}))
+        self.assertIn("subject", str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
 
 
 if __name__ == "__main__":  # pragma: no cover

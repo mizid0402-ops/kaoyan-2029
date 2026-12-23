@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from ky.exam.topic_weights import aggregate_topic_weights
 from ky.knowledge import KnowledgePointError, load_knowledge_points
 from ky.models import ContractError, load_yaml_text
-from ky.storage.atomic import replace_bytes
+from ky.file_io.atomic import replace_bytes
 from ky.workspace import Workspace, load_workspace
 
 
@@ -109,6 +109,9 @@ def _load_inputs(
 def _write_target(workspace: Workspace) -> Path:
     """Resolve the registered output while allowing the file to be absent."""
     key = "reference.topic_weights"
+    # Optional since the new-core package 1 (G1): only weighted_mastery workspaces register it.
+    if workspace.topic_weights is None:
+        raise ContractError("not registered", key)
     root = workspace.root.resolve(strict=True)
     try:
         target = workspace.topic_weights.resolve(strict=False)

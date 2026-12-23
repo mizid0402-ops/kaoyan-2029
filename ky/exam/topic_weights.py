@@ -1,7 +1,8 @@
 """M6 topic-weight aggregation from ``contracts/topic_weights.md``.
 
-Public interface: :func:`aggregate_topic_weights`. The function combines a
-batch manifest, coder output documents, and registered effective-tree nodes.
+Public interfaces: ``aggregate_topic_weights``, ``WEIGHT_SUM_TOLERANCE``,
+``distributions_from_weights``, ``distribution_argmax``, ``distribution_rejection``,
+and ``apply_distributions_to_index``.
 """
 
 from __future__ import annotations
@@ -16,7 +17,18 @@ from ky.knowledge import KnowledgePoint, nearest_ancestor_with_scope
 from ky.models import ContractError
 
 
+# The upstream confidence-weighted attribution (data/review_weights/topic_weights.json) rounds
+# each node's weight to 3 decimal places before writing. Summing several rounded numbers does
+# not land exactly on 1.0: checked against the actual file, 99/432 distributions deviate from
+# 1.0 by up to 0.002 (max 9 terms in one distribution), none more. A 1e-6 tolerance would flag
+# ~23% of real, correct distributions as broken; 5e-3 comfortably covers the observed rounding
+# noise while still catching a real error (a dropped term, a wrong confidence weight), which in
+# this data always moves the sum by much more than half a percent. Shared by the M5 verifier.
+WEIGHT_SUM_TOLERANCE = 5e-3
+
 _PAPER_SOURCE_RE = re.compile(r"^[a-z][a-z0-9]*$")
+_NATIONAL_QUESTION_KEY = re.compile(r"^([a-z][a-z0-9]*)-(\d{4})-(\d+)$")
+_PAPER_QUESTION_KEY = re.compile(r"^([a-z][a-z0-9]*)-([a-z][a-z0-9]*)-(\d{4})-(\d+)$")
 
 
 def _mapping(value: Any, path: str) -> Mapping[str, Any]:
@@ -415,4 +427,111 @@ def aggregate_topic_weights(
         "batch_stats": batch_stats,
         "topic_weight": _ordered_topic_weights(topic_weights),
         "per_question": per_question,
+    }
+
+
+def distributions_from_weights(
+    weights: Mapping,
+) -> dict[tuple[str, str, str, int], dict[str, float]]:
+    """Key by (subject, year, source, number), independent of question-ID padding."""
+    out: dict[tuple[str, str, str, int], dict[str, float]] = {}
+    for key, value in weights["per_question"].items():
+        match = _PAPER_QUESTION_KEY.fullmatch(key)
+        if match:
+            subject, paper_source, year, number = match.groups()
+        else:
+            match = _NATIONAL_QUESTION_KEY.fullmatch(key)
+            if not match:
+                raise ValueError(f"unparseable per_question key: {key!r}")
+            subject, year, number = match.groups()
+            paper_source = "national"
+        out[(subject, year, paper_source, int(number))] = value["distribution"]
+    return out
+
+
+def distribution_argmax(distribution: Mapping[str, float]) -> str:
+    """Choose the first maximum in source order, matching the exam-index verifier.
+
+    Exact ties for the top weight are common in the real distributions, so this must use the
+    same idiom as ``tools/verify_408_index.py`` (``max`` over the insertion-ordered dict), or
+    the two would disagree on which entries are valid.
+    """
+    return max(distribution, key=distribution.get)
+
+
+def distribution_rejection(distribution: Mapping[str, float]) -> str | None:
+    """Return why a distribution cannot be transcribed, or None if it can."""
+    if not distribution:
+        return "empty distribution"
+    bad_weights = [
+        node
+        for node, weight in distribution.items()
+        if isinstance(weight, bool)
+        or not isinstance(weight, (int, float))
+        or weight <= 0
+    ]
+    if bad_weights:
+        return f"non-positive weight(s) {bad_weights}"
+    total = sum(distribution.values())
+    if abs(total - 1.0) > WEIGHT_SUM_TOLERANCE:
+        return f"weights sum to {total:.6f}, not 1.0"
+    return None
+
+
+def apply_distributions_to_index(
+    index: dict,
+    distributions: Mapping[tuple[str, str, str, int], Mapping[str, float]],
+) -> dict:
+    """Transcribe distributions into one index in place and return its report."""
+    subject = index["subject_id"]
+    year = str(index["exam_year"])
+    paper_source = index.get("paper_source", "national")
+
+    written = 0
+    unchanged = 0
+    missing: list[str] = []
+    rejected: list[tuple[str, str]] = []
+    single = 0
+    spread = 0
+
+    for entry in index["entries"]:
+        key = (subject, year, paper_source, entry["number"])
+        distribution = distributions.get(key)
+        if distribution is None:
+            missing.append(entry["question_id"])
+            continue
+
+        rejection = distribution_rejection(distribution)
+        if rejection is not None:
+            rejected.append((entry["question_id"], rejection))
+            continue
+
+        primary = distribution_argmax(distribution)
+        status = "assigned_multi_model" if len(distribution) == 1 else "assigned_unreviewed"
+        before = (
+            entry.get("knowledge_point_id"),
+            entry.get("knowledge_point_weights"),
+            entry.get("knowledge_point_status"),
+        )
+        weights = dict(distribution)
+        if before == (primary, weights, status):
+            unchanged += 1
+        else:
+            written += 1
+        entry["knowledge_point_id"] = primary
+        entry["knowledge_point_weights"] = weights
+        entry["knowledge_point_status"] = status
+        if len(distribution) == 1:
+            single += 1
+        else:
+            spread += 1
+
+    return {
+        "data": index,
+        "written": written,
+        "unchanged": unchanged,
+        "missing": missing,
+        "rejected": rejected,
+        "single": single,
+        "spread": spread,
     }

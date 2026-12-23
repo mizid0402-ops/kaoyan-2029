@@ -14,13 +14,14 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ky.availability import Availability, DerivedDailyMinutes, availability_for_workspace
+from ky.learning_context import planning_learning_context
 from ky.models import ContractError, KaoyanConfig, config_to_mapping, load_config
 from ky.pacing.port import PacingSettings, cycle_for_date, settings_for_workspace
 from ky.pacing.storage import read_report, report_path
-from ky.planner.port import canonical_json_bytes
+from ky.file_io.canonical_json import canonical_json_bytes
 from ky.schedule.budget import resolve_day_budget
 from ky.schedule.planning import RoutePlan, route_plan_to_mapping
-from ky.storage.route_store import RoutePlanStore
+from ky.plan_store.route import RoutePlanStore
 from ky.timetable import timetable_for_workspace
 from ky.workspace import Workspace, load_workspace
 
@@ -98,6 +99,9 @@ def pacing_input_from_snapshot(
             "source": budget.base_source,
         },
     }
+    context = planning_learning_context(workspace, today)
+    if context is not None:
+        package["learning_context"] = context
     return package, hashlib.sha256(canonical_json_bytes(package)).hexdigest()
 
 
@@ -126,6 +130,6 @@ def create_pacing_input(
         raise ContractError("pacing input path resolves outside staging/inputs",
                             target.as_posix()) from exc
     inputs.mkdir(parents=True, exist_ok=True)
-    from ky.storage.atomic import replace_bytes
+    from ky.file_io.atomic import replace_bytes
     replace_bytes(target, canonical_json_bytes(package))
     return target, digest

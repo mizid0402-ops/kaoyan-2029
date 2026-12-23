@@ -24,8 +24,8 @@ from ky.schedule.planning import (
     parse_route_plan,
     route_plan_to_mapping,
 )
-from ky.storage.day_plan_store import StorageError
-from ky.storage.route_store import RoutePlanStore
+from ky.file_io.records import StorageError
+from ky.plan_store.route import RoutePlanStore
 
 
 START = date(2026, 9, 15)
@@ -329,7 +329,7 @@ class TestRoutePlanStore(unittest.TestCase):
             root = Path(temporary)
             store = RoutePlanStore(root)
             with patch(
-                "ky.storage.route_store.replace_bytes",
+                "ky.plan_store.route.replace_bytes",
                 side_effect=OSError("manifest unavailable"),
             ):
                 with self.assertRaisesRegex(OSError, "manifest unavailable"):
@@ -350,7 +350,7 @@ class TestRoutePlanStore(unittest.TestCase):
                 raise OSError("manifest unavailable")
 
             with patch(
-                "ky.storage.route_store.replace_bytes",
+                "ky.plan_store.route.replace_bytes",
                 side_effect=replace_after_external_write,
             ):
                 with self.assertRaisesRegex(OSError, "manifest unavailable"):
@@ -370,8 +370,8 @@ class TestRoutePlanStore(unittest.TestCase):
                 final_path.unlink()
                 final_path.write_bytes(external_bytes)
 
-            with patch("ky.storage.route_store.os.link", side_effect=link_then_swap), patch(
-                "ky.storage.route_store.replace_bytes",
+            with patch("ky.plan_store.route.os.link", side_effect=link_then_swap), patch(
+                "ky.plan_store.route.replace_bytes",
                 side_effect=OSError("manifest unavailable"),
             ):
                 with self.assertRaisesRegex(OSError, "manifest unavailable"):
@@ -402,7 +402,7 @@ class TestRoutePlanStore(unittest.TestCase):
             root = Path(temporary)
             orphan = root / "route--r1.yaml"
             orphan.write_bytes(b"unregistered")
-            with patch("ky.storage.route_store.os.link") as link:
+            with patch("ky.plan_store.route.os.link") as link:
                 with self.assertRaisesRegex(StorageError, "未登记的版本文件") as caught:
                     RoutePlanStore(root).write_route_plan(make_route())
                 link.assert_not_called()
@@ -420,7 +420,7 @@ class TestRoutePlanStore(unittest.TestCase):
                 Path(target).write_bytes(external_bytes)
                 real_link(source, target)
 
-            with patch("ky.storage.route_store.os.link", side_effect=create_target_then_link):
+            with patch("ky.plan_store.route.os.link", side_effect=create_target_then_link):
                 with self.assertRaisesRegex(StorageError, "未登记的版本文件"):
                     RoutePlanStore(root).write_route_plan(make_route())
             self.assertEqual(final_path.read_bytes(), external_bytes)

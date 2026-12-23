@@ -3,7 +3,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import os
+import subprocess
+import sys
 import tempfile
+import types
 import unittest
 from dataclasses import fields
 from pathlib import Path
@@ -24,6 +27,16 @@ from ky.workspace import (
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_FILE = ROOT / WORKSPACE_FILENAME
+# Last commit before M47 added the three script keys (AGENTS.md 12a: a pinned hash, not HEAD).
+BASELINE_COMMIT = "54a971b"
+DAILY_SCRIPT_KEYS = ("daily_ai_command", "site_pull_script", "site_release_script",
+                     "question_ai_command", "notify_script")
+# Last commit before M50-A2 added settings.question_ai_command (AGENTS.md 12a).
+QUESTION_AI_BASELINE = "6aabf3a74693d2bb3018a19c33c2c66fc22c40bf"
+# Last commit before M52 added settings.notify_script (AGENTS.md 12a).
+NOTIFY_BASELINE = "991a6c3"
+# study_mode 加入前的注册表。
+REGISTRY_SEED_COMMIT = "81f4fed"
 
 # Replacement implementations can register here and will run through the same
 # language-independent acceptance contract.
@@ -190,6 +203,163 @@ def _registry_variants(seed: dict) -> list[tuple[str, dict, bool]]:
 
 
 class WorkspaceContractTests(unittest.TestCase):
+    def test_textbook_tree_view_roles(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / WORKSPACE_FILENAME
+            document = copy.deepcopy(BASE_DOCUMENT)
+            view = document["supplementary"]["alpha_supplement"]
+            view["kind"] = "textbook_tree"
+            view["files"] = {"tree": "data/book.yaml"}
+            _write_doc(path, document)
+            self.assertIn("alpha_supplement", load_workspace(path).supplementary)
+            view["files"]["mapping"] = "data/mapping.yaml"
+            _write_doc(path, document)
+            self.assertIn("mapping", load_workspace(path).supplementary[
+                "alpha_supplement"].files)
+            view["files"] = {"mapping": "data/mapping.yaml"}
+            _write_doc(path, document)
+            with self.assertRaisesRegex(ContractError, "required role is missing"):
+                load_workspace(path)
+            view["files"] = {"tree": "data/book.yaml", "unknown": "data/x.yaml"}
+            _write_doc(path, document)
+            with self.assertRaisesRegex(ContractError, "unknown field"):
+                load_workspace(path)
+
+    def test_concept_source_requires_only_a_registered_subject_and_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / WORKSPACE_FILENAME
+            document = copy.deepcopy(BASE_DOCUMENT)
+            subject = next(iter(document["subjects"]))
+            document["subjects"][subject].pop("features", None)
+            source = {"path": "deck.yaml"}
+            document["reference"]["card_sources"] = {subject: {"concept_v1": source}}
+            (root / "deck.yaml").touch()
+            _write_doc(path, document)
+            workspace = load_workspace(path)
+            field = f"reference.card_sources.{subject}.concept_v1"
+            self.assertEqual(workspace.require(f"{field}.path"), root / "deck.yaml")
+            source["resource_prefix"] = "not-allowed"
+            _write_doc(path, document)
+            with self.assertRaises(ContractError) as caught:
+                load_workspace(path)
+            self.assertEqual(caught.exception.path, f"{field}.resource_prefix")
+
+    def test_card_sources_by_subject_and_format(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / WORKSPACE_FILENAME
+            document = copy.deepcopy(BASE_DOCUMENT)
+            first, second = document["subjects"]
+            sources = {}
+            for subject in (first, second):
+                document["subjects"][subject]["features"] = ["vocabulary"]
+                sources[subject] = {"vocabulary_v1": {
+                    "path": f"{subject}.sqlite", "resource_prefix": f"{subject}-batch",
+                    "source_tier": "checked_by_ledger",
+                }}
+            document["reference"]["card_sources"] = sources
+            sources[first]["vocabulary_v1"]["legacy_delivery"] = True
+            _write_doc(path, document)
+            workspace = load_workspace(path)
+            bank = workspace.card_sources[first]["vocabulary_v1"]
+            self.assertEqual(bank.path, root / f"{first}.sqlite")
+            self.assertEqual(bank.resource_prefix, f"{first}-batch")
+            self.assertEqual(bank.source_tier, "checked_by_ledger")
+            self.assertTrue(bank.legacy_delivery)
+            self.assertFalse(workspace.card_sources[second]["vocabulary_v1"].legacy_delivery)
+            bank.path.touch()
+            field = f"reference.card_sources.{first}.vocabulary_v1.path"
+            self.assertEqual(workspace.require(field), bank.path)
+
+            field = f"reference.card_sources.{second}"
+            cases = (
+                ({}, field, "registered vocabulary subject"),
+                ({"spellings": {}}, f"{field}.spellings", "unsupported card source format"),
+                ({"resource_prefix": bank.resource_prefix},
+                 f"{field}.vocabulary_v1.resource_prefix", "duplicate resource prefix"),
+                ({"legacy_delivery": True}, f"{field}.vocabulary_v1.legacy_delivery",
+                 "legacy delivery already assigned"),
+                ({"unexpected": False}, f"{field}.vocabulary_v1.unexpected", "unknown"),
+            )
+            for changes, error_path, message in cases:
+                with self.subTest(changes=changes):
+                    invalid = copy.deepcopy(document)
+                    other = invalid["reference"]["card_sources"][second]
+                    if not changes:
+                        del invalid["subjects"][second]["features"]
+                    elif any(isinstance(value, dict) for value in changes.values()):
+                        other.update(changes)
+                    else:
+                        other["vocabulary_v1"].update(changes)
+                    _write_doc(path, invalid)
+                    with self.assertRaisesRegex(ContractError, message) as caught:
+                        load_workspace(path)
+                    self.assertTrue(caught.exception.path.endswith(error_path), caught.exception)
+
+    def test_current_registry_loads_vocabulary_cards_for_eng1(self) -> None:
+        # Copy only the main registry so this test does not read a local overlay.
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / WORKSPACE_FILENAME
+            source.write_bytes(WORKSPACE_FILE.read_bytes())
+            profile = load_workspace(source).subject_profiles["eng1"]
+        self.assertEqual(profile.study_mode, "cards")
+        self.assertEqual(profile.cards, "vocabulary")
+
+    def test_subject_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / WORKSPACE_FILENAME
+            document = copy.deepcopy(BASE_DOCUMENT)
+            subject = next(iter(document["subjects"]))
+            profile = document["subjects"][subject]
+            _write_doc(source, document)
+            self.assertEqual(load_workspace(source).subject_profiles[subject].aliases, ())
+            profile["aliases"] = ["Alpha study", "Another name"]
+            _write_doc(source, document)
+            self.assertEqual(load_workspace(source).subject_profiles[subject].aliases,
+                             tuple(profile["aliases"]))
+            for value, suffix in (("Alpha", ""), ([" "], "[0]"), ([3], "[0]")):
+                with self.subTest(value=value):
+                    profile["aliases"] = value
+                    _write_doc(source, document)
+                    with self.assertRaises(ContractError) as caught:
+                        load_workspace(source)
+                    self.assertEqual(caught.exception.path, f"subjects.{subject}.aliases{suffix}")
+
+    def test_subject_study_modes(self) -> None:
+        cases = (
+            ({"features": ["vocabulary"]}, ("lesson", None), None),
+            ({"study_mode": "lesson"}, ("lesson", None), None),
+            ({"features": ["vocabulary"], "study_mode": "cards", "cards": "vocabulary"},
+             ("cards", "vocabulary"), None),
+            ({"study_mode": "cards"}, None, ("cards", "required field is missing")),
+            ({"cards": "vocabulary"}, None, ("cards", "cards require study_mode: cards")),
+            ({"study_mode": "lesson", "cards": "vocabulary"}, None,
+             ("cards", "cards require study_mode: cards")),
+            ({"study_mode": "cards", "cards": "concept"}, None,
+             ("cards", "card kind not implemented yet")),
+            ({"study_mode": "cards", "cards": "vocabulary"}, None,
+             ("cards", "vocabulary cards require vocabulary feature")),
+            ({"study_mode": "unknown"}, None, ("study_mode", "unknown study mode")),
+            ({"study_mode": "cards", "cards": "unknown"}, None,
+             ("cards", "unknown card kind")),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / WORKSPACE_FILENAME
+            for options, expected, error in cases:
+                with self.subTest(options=options):
+                    document = copy.deepcopy(BASE_DOCUMENT)
+                    document["subjects"]["alpha"].update(options)
+                    _write_doc(source, document)
+                    if error is None:
+                        profile = load_workspace(source).subject_profiles["alpha"]
+                        self.assertEqual((profile.study_mode, profile.cards), expected)
+                    else:
+                        key, message = error
+                        with self.assertRaisesRegex(ContractError, message) as caught:
+                            load_workspace(source)
+                        self.assertEqual(caught.exception.path, f"subjects.alpha.{key}")
+
     def test_weighted_mastery_is_a_registered_subject_feature(self) -> None:
         document = copy.deepcopy(BASE_DOCUMENT)
         document["subjects"]["alpha"]["features"] = ["weighted_mastery"]
@@ -600,6 +770,81 @@ class WorkspaceContractTests(unittest.TestCase):
                 with self.assertRaises(ContractError) as caught:
                     workspace.require("reference.weight_batches")
                 self.assertEqual(caught.exception.path, "reference.weight_batches")
+
+    def test_4c_site_releases_is_an_optional_read_only_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "workspace"
+            root.mkdir()
+            source = root / WORKSPACE_FILENAME
+
+            # Unregistered (the default registry) loads fine and stays unreadable.
+            _write_doc(source, BASE_DOCUMENT)
+            workspace = load_workspace(source)
+            self.assertIsNone(workspace.site_releases)
+            with self.assertRaises(ContractError) as caught:
+                workspace.require("state.site_releases")
+            self.assertEqual(caught.exception.path, "state.site_releases")
+            self.assertIn("not registered", str(caught.exception))
+            with self.assertRaises(ContractError) as caught:
+                workspace.write_target("state.site_releases")
+            self.assertEqual(caught.exception.path, "state.site_releases")
+
+            # Registered directory: require() returns it, write_target() still refuses.
+            doc = copy.deepcopy(BASE_DOCUMENT)
+            doc["state"]["site_releases"] = "data/releases"
+            _write_doc(source, doc)
+            (root / "data" / "releases").mkdir(parents=True)
+            workspace = load_workspace(source)
+            self.assertEqual(workspace.site_releases, root / "data" / "releases")
+            self.assertEqual(
+                workspace.require("state.site_releases"), root / "data" / "releases"
+            )
+            with self.assertRaises(ContractError) as caught:
+                workspace.write_target("state.site_releases")
+            self.assertEqual(caught.exception.path, "state.site_releases")
+            # Registering this read-only key does not open the other state.* targets.
+            with self.assertRaises(ContractError) as caught:
+                workspace.require("state.plans")
+            self.assertEqual(caught.exception.path, "state.plans")
+
+            # Missing directory and wrong type are contract errors on require().
+            doc["state"]["site_releases"] = "data/missing-releases"
+            _write_doc(source, doc)
+            with self.assertRaises(ContractError) as caught:
+                load_workspace(source).require("state.site_releases")
+            self.assertEqual(caught.exception.path, "state.site_releases")
+            self.assertIn("registered directory does not exist", str(caught.exception))
+
+            (root / "releases-file").write_text("x", encoding="utf-8")
+            doc["state"]["site_releases"] = "releases-file"
+            _write_doc(source, doc)
+            with self.assertRaises(ContractError) as caught:
+                load_workspace(source).require("state.site_releases")
+            self.assertEqual(caught.exception.path, "state.site_releases")
+            self.assertIn("expected a directory", str(caught.exception))
+
+            # Invalid values are rejected at load time, like any other registered path.
+            for invalid in (42, "../outside-releases"):
+                with self.subTest(invalid=invalid):
+                    doc["state"]["site_releases"] = invalid
+                    _write_doc(source, doc)
+                    with self.assertRaises(ContractError) as caught:
+                        load_workspace(source)
+                    self.assertEqual(caught.exception.path, "state.site_releases")
+
+            # The normal home for this key is the local overlay; it behaves the same.
+            _write_doc(source, BASE_DOCUMENT)
+            _write_local_doc(root, {
+                "schema_version": 1,
+                "state": {"site_releases": "personal/releases"},
+            })
+            (root / "personal" / "releases").mkdir(parents=True)
+            workspace = load_workspace(source)
+            self.assertEqual(workspace.site_releases, root / "personal" / "releases")
+            self.assertEqual(
+                workspace.require("state.site_releases"),
+                root / "personal" / "releases",
+            )
 
     def test_5_lazy_existence_type_and_symlink_checks(self) -> None:
         for loader in LOADERS:
@@ -1043,6 +1288,258 @@ class WorkspaceContractTests(unittest.TestCase):
                     field.name,
                 )
 
+    def test_learning_module_targets_are_optional_local_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            _write_doc(source, BASE_DOCUMENT)
+            workspace = load_workspace(source)
+            for name in ("learning_notes", "diagnostics", "initial_stage"):
+                self.assertIsNone(getattr(workspace, name))
+                with self.assertRaises(ContractError):
+                    workspace.write_target(f"state.{name}")
+            _write_local_doc(root, {
+                "schema_version": 1,
+                "state": {
+                    "learning_notes": "data/personal/notes",
+                    "diagnostics": "data/personal/diagnostics",
+                    "initial_stage": "data/personal/initial-stage",
+                },
+            })
+            workspace = load_workspace(source)
+            for name, relative in (
+                ("learning_notes", "data/personal/notes"),
+                ("diagnostics", "data/personal/diagnostics"),
+                ("initial_stage", "data/personal/initial-stage"),
+            ):
+                target = workspace.write_target(f"state.{name}")
+                self.assertEqual(target, root / relative)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("invalid directory", encoding="utf-8")
+                with self.assertRaises(ContractError):
+                    workspace.write_target(f"state.{name}")
+
+    def test_slider_plans_is_an_optional_state_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            _write_doc(source, BASE_DOCUMENT)
+            unregistered = load_workspace(source)
+            self.assertIsNone(unregistered.slider_plans)
+            with self.assertRaises(ContractError):
+                unregistered.write_target("state.slider_plans")
+
+            registered_doc = copy.deepcopy(BASE_DOCUMENT)
+            registered_doc["state"]["slider_plans"] = "state/slider"
+            _write_doc(source, registered_doc)
+            registered = load_workspace(source)
+            self.assertEqual(registered.slider_plans, root / "state" / "slider")
+            self.assertEqual(registered.write_target("state.slider_plans"),
+                             root / "state" / "slider")
+            (root / "state").mkdir()
+            (root / "state" / "slider").write_text("not a directory", encoding="utf-8")
+            with self.assertRaises(ContractError):
+                registered.write_target("state.slider_plans")
+
+    def test_content_sequences_is_an_optional_state_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            document = copy.deepcopy(BASE_DOCUMENT)
+            _write_doc(source, document)
+            workspace = load_workspace(source)
+            self.assertIsNone(workspace.content_sequences)
+            with self.assertRaises(ContractError):
+                workspace.write_target("state.content_sequences")
+
+            document["state"]["content_sequences"] = "state/sequences"
+            _write_doc(source, document)
+            workspace = load_workspace(source)
+            target = root / "state" / "sequences"
+            self.assertEqual(workspace.content_sequences, target)
+            self.assertEqual(workspace.write_target("state.content_sequences"), target)
+            self.assertFalse(target.exists())
+
+    def test_card_batches_is_an_optional_state_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            document = copy.deepcopy(BASE_DOCUMENT)
+            source.write_bytes(yaml.safe_dump(document).encode("utf-8"))
+            workspace = load_workspace(source)
+            key = "state.card_batches"
+            self.assertIsNone(workspace.card_batches)
+            with self.assertRaises(ContractError) as error:
+                workspace.write_target(key)
+            self.assertEqual(error.exception.path, key)
+
+            document["state"]["card_batches"] = "state/batches"
+            source.write_bytes(yaml.safe_dump(document).encode("utf-8"))
+            workspace = load_workspace(source)
+            target = root / "state" / "batches"
+            self.assertEqual(workspace.card_batches, target)
+            self.assertEqual(workspace.write_target(key), target)
+            self.assertFalse(target.exists())
+
+    def test_card_batches_can_be_registered_in_a_local_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            source.write_bytes(yaml.safe_dump(BASE_DOCUMENT).encode("utf-8"))
+            local = {"schema_version": 1, "state": {"card_batches": "local/batches"}}
+            (root / "kaoyan.workspace.local.yaml").write_bytes(yaml.safe_dump(local).encode())
+            workspace = load_workspace(source)
+            self.assertEqual(workspace.write_target("state.card_batches"), root / "local/batches")
+
+    def test_stage_calendar_is_an_optional_state_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            document = copy.deepcopy(BASE_DOCUMENT)
+            source.write_bytes(yaml.safe_dump(document).encode("utf-8"))
+            workspace = load_workspace(source)
+            key = "state.stage_calendar"
+            self.assertIsNone(workspace.stage_calendar)
+            with self.assertRaises(ContractError) as error:
+                workspace.require(key)
+            self.assertEqual(error.exception.path, key)
+
+            document["state"]["stage_calendar"] = "state/calendar"
+            source.write_bytes(yaml.safe_dump(document).encode("utf-8"))
+            workspace = load_workspace(source)
+            target = root / "state" / "calendar"
+            self.assertEqual(workspace.stage_calendar, target)
+            self.assertEqual(workspace.write_target(key), target)
+            self.assertFalse(target.exists())
+
+    def test_daily_lessons_is_an_optional_state_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            document = copy.deepcopy(BASE_DOCUMENT)
+            _write_doc(source, document)
+            workspace = load_workspace(source)
+            key = "state.daily_lessons"
+            self.assertIsNone(workspace.daily_lessons)
+            with self.assertRaises(ContractError) as error:
+                workspace.write_target(key)
+            self.assertEqual(error.exception.path, key)
+
+            document["state"]["daily_lessons"] = "state/lessons"
+            _write_doc(source, document)
+            workspace = load_workspace(source)
+            target = root / "state" / "lessons"
+            self.assertEqual(workspace.daily_lessons, target)
+            self.assertEqual(workspace.write_target(key), target)
+            self.assertFalse(target.exists())
+
+    def test_daily_reviews_is_an_optional_state_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            document = copy.deepcopy(BASE_DOCUMENT)
+            _write_doc(source, document)
+            workspace = load_workspace(source)
+            key = "state.daily_reviews"
+            self.assertIsNone(workspace.daily_reviews)
+            with self.assertRaises(ContractError) as error:
+                workspace.write_target(key)
+            self.assertEqual(error.exception.path, key)
+
+            document["state"]["daily_reviews"] = "state/reviews"
+            _write_doc(source, document)
+            workspace = load_workspace(source)
+            target = root / "state" / "reviews"
+            self.assertEqual(workspace.daily_reviews, target)
+            self.assertEqual(workspace.write_target(key), target)
+            self.assertFalse(target.exists())
+
+    def test_stage_calendar_can_be_registered_in_a_local_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            source.write_bytes(yaml.safe_dump(BASE_DOCUMENT).encode("utf-8"))
+            local = {"schema_version": 1, "state": {"stage_calendar": "local/calendar"}}
+            (root / "kaoyan.workspace.local.yaml").write_bytes(yaml.safe_dump(local).encode())
+            target = root / "local" / "calendar"
+            workspace = load_workspace(source)
+            self.assertEqual(workspace.stage_calendar, target)
+            self.assertEqual(workspace.write_target("state.stage_calendar"), target)
+
+    def test_figure_paths_are_optional_in_the_main_registry_and_local_overlay(self) -> None:
+        figure_paths = {
+            "settings": {"lesson_figure_command": "scripts/lesson_figure.py"},
+            "state": {"lesson_figures": "state/figures"},
+        }
+        for local in (False, True):
+            with self.subTest(local=local), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source = root / WORKSPACE_FILENAME
+                document = copy.deepcopy(BASE_DOCUMENT)
+                _write_doc(source, document)
+                unregistered = load_workspace(source)
+                self.assertIsNone(unregistered.lesson_figure_command)
+                self.assertIsNone(unregistered.lesson_figures)
+                if local:
+                    _write_local_doc(root, {"schema_version": 1, **figure_paths})
+                else:
+                    for section, paths in figure_paths.items():
+                        document[section].update(paths)
+                    _write_doc(source, document)
+
+                script = root / figure_paths["settings"]["lesson_figure_command"]
+                script.parent.mkdir()
+                script.write_text("# fixture\n", encoding="utf-8")
+                expected_store = root / figure_paths["state"]["lesson_figures"]
+                workspace = load_workspace(source)
+                self.assertEqual(workspace.lesson_figure_command, script)
+                self.assertEqual(workspace.require("settings.lesson_figure_command"), script)
+                self.assertEqual(workspace.lesson_figures, expected_store)
+                self.assertEqual(workspace.write_target("state.lesson_figures"), expected_store)
+
+    def test_lesson_block_registry_keys(self) -> None:
+        for local in (False, True):
+            with self.subTest(local=local), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source = root / WORKSPACE_FILENAME
+                document = copy.deepcopy(BASE_DOCUMENT)
+                document["subjects"]["alpha"]["lesson_blocks"] = ["observe", "explain"]
+                document["reference"]["lesson_block_library"] = "blocks.yaml"
+                state = {"stage_lesson_layouts": "state/layouts"}
+                if local:
+                    _write_local_doc(root, {"schema_version": 1, "state": state})
+                else:
+                    document["state"].update(state)
+                _write_doc(source, document)
+                library = root / "blocks.yaml"
+                library.touch()
+                workspace = load_workspace(source)
+                self.assertEqual(workspace.require("reference.lesson_block_library"), library)
+                self.assertEqual(workspace.write_target("state.stage_lesson_layouts"),
+                                 root / state["stage_lesson_layouts"])
+                self.assertEqual(workspace.subject_profiles["alpha"].lesson_blocks,
+                                 ("observe", "explain"))
+                self.assertIsNone(workspace.subject_profiles["beta"].lesson_blocks)
+
+    def test_invalid_lesson_block_registry_keys(self) -> None:
+        cases = (
+            ("reference.lesson_block_library", "../blocks.yaml", ""),
+            ("state.stage_lesson_layouts", [], ""),
+            ("subjects.alpha.lesson_blocks", [], ""),
+            ("subjects.alpha.lesson_blocks", ["observe", "observe"], "[1]"),
+            ("subjects.alpha.lesson_blocks", [False], "[0]"),
+            ("subjects.alpha.lesson_blocks", ["   "], "[0]"),
+        )
+        for key, value, suffix in cases:
+            with self.subTest(key=key, value=value), tempfile.TemporaryDirectory() as temporary:
+                source = Path(temporary) / WORKSPACE_FILENAME
+                document = copy.deepcopy(BASE_DOCUMENT)
+                set_nested_value(document, tuple(key.split(".")), value)
+                _write_doc(source, document)
+                with self.assertRaises(ContractError) as caught:
+                    load_workspace(source)
+                self.assertEqual(caught.exception.path, key + suffix)
+
     def test_local_overlay_registers_each_allowed_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1179,6 +1676,302 @@ class WorkspaceContractTests(unittest.TestCase):
                 workspace.local_sha256,
                 hashlib.sha256(selected_local.read_bytes()).hexdigest(),
             )
+
+    def test_daily_script_settings_are_optional_file_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            _write_doc(source, BASE_DOCUMENT)
+            workspace = load_workspace(source)
+            for key in DAILY_SCRIPT_KEYS:
+                with self.subTest(unregistered=key):
+                    self.assertIsNone(getattr(workspace, key))
+                    with self.assertRaises(ContractError) as caught:
+                        workspace.require(f"settings.{key}")
+                    self.assertEqual(caught.exception.path, f"settings.{key}")
+                    self.assertIn("not registered", str(caught.exception))
+
+            doc = copy.deepcopy(BASE_DOCUMENT)
+            doc["settings"] = {key: f"scripts/{key}.py" for key in DAILY_SCRIPT_KEYS}
+            _write_doc(source, doc)
+            workspace = load_workspace(source)
+            for key in DAILY_SCRIPT_KEYS:
+                with self.subTest(registered=key):
+                    expected = root / "scripts" / f"{key}.py"
+                    self.assertEqual(getattr(workspace, key), expected)
+                    with self.assertRaises(ContractError) as caught:
+                        workspace.require(f"settings.{key}")
+                    self.assertIn("registered file does not exist", str(caught.exception))
+                    expected.parent.mkdir(exist_ok=True)
+                    expected.write_text("print()", encoding="utf-8")
+                    self.assertEqual(workspace.require(f"settings.{key}"), expected)
+
+            # A directory is not a script.
+            (root / "scripts" / "dir").mkdir()
+            doc["settings"] = {"site_pull_script": "scripts/dir"}
+            _write_doc(source, doc)
+            with self.assertRaises(ContractError) as caught:
+                load_workspace(source).require("settings.site_pull_script")
+            self.assertEqual(caught.exception.path, "settings.site_pull_script")
+            self.assertIn("expected a file", str(caught.exception))
+
+            for invalid in (42, "../outside.py"):
+                with self.subTest(invalid=invalid):
+                    doc["settings"] = {"daily_ai_command": invalid}
+                    _write_doc(source, doc)
+                    with self.assertRaises(ContractError) as caught:
+                        load_workspace(source)
+                    self.assertEqual(caught.exception.path, "settings.daily_ai_command")
+
+    def test_daily_script_settings_register_in_the_local_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            _write_doc(source, BASE_DOCUMENT)
+            _write_local_doc(root, {
+                "schema_version": 1,
+                "settings": {key: f"data/personal/{key}.cmd" for key in DAILY_SCRIPT_KEYS},
+            })
+            (root / "data" / "personal").mkdir(parents=True)
+            for key in DAILY_SCRIPT_KEYS:
+                (root / "data" / "personal" / f"{key}.cmd").write_text("rem", encoding="utf-8")
+            workspace = load_workspace(source)
+            for key in DAILY_SCRIPT_KEYS:
+                with self.subTest(key=key):
+                    expected = root / "data" / "personal" / f"{key}.cmd"
+                    self.assertEqual(workspace.require(f"settings.{key}"), expected)
+
+            # Registering the same key in both registries is the usual "local field is already
+            # registered" violation.
+            for key in DAILY_SCRIPT_KEYS:
+                with self.subTest(duplicate=key):
+                    main = copy.deepcopy(BASE_DOCUMENT)
+                    main["settings"][key] = f"data/main-{key}.py"
+                    _write_doc(source, main)
+                    with self.assertRaises(ContractError) as caught:
+                        load_workspace(source)
+                    self.assertEqual(caught.exception.path, f"local.settings.{key}")
+
+    def test_registries_without_daily_script_keys_load_like_the_baseline(self) -> None:
+        seed = self._load_baseline_registry_seed()
+        old = self._load_baseline_workspace_module()
+        cases = [(name, document) for name, document, _ in _registry_variants(seed)]
+        cases.append(("base", copy.deepcopy(BASE_DOCUMENT)))
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / WORKSPACE_FILENAME
+            _write_local_doc(Path(temporary), {
+                "schema_version": 1,
+                "settings": {"exam_config": "personal/config.yaml"},
+                "state": {"timetable": "personal/timetable.yaml"},
+            })
+            for name, document in cases:
+                with self.subTest(variant=name):
+                    _write_doc(source, document)
+                    self._assert_same_outcome(old, source)
+
+    def test_registries_without_question_ai_command_load_like_the_a1_baseline(self) -> None:
+        from tests._baseline_harness import fixed_source, load_isolated
+
+        seed = self._load_baseline_registry_seed()
+        source = fixed_source(
+            ROOT, QUESTION_AI_BASELINE, "ky/workspace.py",
+            lambda data: b"question_ai_command" not in data and b"daily_ai_command" in data,
+        )
+        old = load_isolated(source, "workspace")
+        cases = [(name, document) for name, document, _ in _registry_variants(seed)]
+        cases.append(("base", copy.deepcopy(BASE_DOCUMENT)))
+        with tempfile.TemporaryDirectory() as temporary:
+            source_path = Path(temporary) / WORKSPACE_FILENAME
+            _write_local_doc(Path(temporary), {
+                "schema_version": 1,
+                "settings": {"exam_config": "personal/config.yaml",
+                             "daily_ai_command": "personal/daily.py"},
+                "state": {"timetable": "personal/timetable.yaml"},
+            })
+            for name, document in cases:
+                with self.subTest(variant=name):
+                    _write_doc(source_path, document)
+                    self._assert_same_fields(old, source_path)
+
+    def test_registries_without_notify_script_load_like_the_m52_baseline(self) -> None:
+        from tests._baseline_harness import fixed_source, load_isolated
+
+        seed = self._load_baseline_registry_seed()
+        source = fixed_source(
+            ROOT, NOTIFY_BASELINE, "ky/workspace.py",
+            lambda data: b"notify_script" not in data and b"question_ai_command" in data,
+        )
+        old = load_isolated(source, "workspace")
+        cases = [(name, document) for name, document, _ in _registry_variants(seed)]
+        cases.append(("base", copy.deepcopy(BASE_DOCUMENT)))
+        with tempfile.TemporaryDirectory() as temporary:
+            source_path = Path(temporary) / WORKSPACE_FILENAME
+            _write_local_doc(Path(temporary), {
+                "schema_version": 1,
+                "settings": {"exam_config": "personal/config.yaml",
+                             "question_ai_command": "personal/question.py"},
+                "state": {"timetable": "personal/timetable.yaml"},
+            })
+            for name, document in cases:
+                with self.subTest(variant=name):
+                    _write_doc(source_path, document)
+                    self._assert_same_fields(old, source_path, unset="notify_script")
+
+    def _assert_same_fields(
+        self, old: types.ModuleType, source: Path, *, unset: str = "question_ai_command",
+    ) -> None:
+        """Same outcome as the baseline module; the new key is the only extra and is unset."""
+        try:
+            expected = old.load_workspace(source)
+        except ContractError as old_error:
+            with self.assertRaises(ContractError) as caught:
+                load_workspace(source)
+            self.assertEqual((caught.exception.path, str(caught.exception)),
+                             (old_error.path, str(old_error)))
+            return
+        actual = load_workspace(source)
+        self._assert_same_workspace_fields(expected, actual)
+        self.assertIsNone(getattr(actual, unset))
+
+    def _assert_same_workspace_fields(self, expected, actual) -> None:
+        for field in fields(expected):
+            if field.name == "subject_profiles":
+                continue
+            # The baseline module defines its own dataclass types.
+            self.assertEqual(
+                repr(getattr(actual, field.name)), repr(getattr(expected, field.name)), field.name
+            )
+
+        # Even when omitted from YAML, new subject fields appear in the current repr.
+        self.assertEqual(tuple(actual.subject_profiles), tuple(expected.subject_profiles))
+        for subject, profile in expected.subject_profiles.items():
+            current = actual.subject_profiles[subject]
+            for field in fields(profile):
+                self.assertEqual(getattr(current, field.name), getattr(profile, field.name),
+                                 f"subject_profiles.{subject}.{field.name}")
+
+    def _load_baseline_registry_seed(self) -> dict:
+        from tests._baseline_harness import fixed_source
+
+        try:
+            source = fixed_source(
+                ROOT, REGISTRY_SEED_COMMIT, "kaoyan.workspace.yaml",
+                lambda data: b"subjects:" in data and b"study_mode" not in data,
+            )
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            self.skipTest(f"baseline registry {REGISTRY_SEED_COMMIT} is not available")
+        return yaml.safe_load(source)
+
+    def _load_baseline_workspace_module(self) -> types.ModuleType:
+        completed = subprocess.run(
+            ["git", "show", f"{BASELINE_COMMIT}:ky/workspace.py"],
+            cwd=ROOT, capture_output=True, check=False,
+        )
+        if completed.returncode != 0:
+            self.skipTest(f"baseline commit {BASELINE_COMMIT} is not available in this clone")
+        text = completed.stdout.decode("utf-8")
+        # The assertion proves the pinned commit is the old version, not the one under test.
+        self.assertNotIn("daily_ai_command", text)
+        module = types.ModuleType("workspace_baseline")
+        # ``@dataclass`` with postponed annotations looks the module up in sys.modules.
+        with patch.dict(sys.modules, {module.__name__: module}):
+            exec(compile(text, f"{BASELINE_COMMIT}:ky/workspace.py", "exec"), module.__dict__)
+        return module
+
+    def _assert_same_outcome(self, old: types.ModuleType, source: Path) -> None:
+        try:
+            expected = old.load_workspace(source)
+        except ContractError as old_error:
+            with self.assertRaises(ContractError) as caught:
+                load_workspace(source)
+            self.assertEqual(
+                (caught.exception.path, str(caught.exception)),
+                (old_error.path, str(old_error)),
+            )
+            return
+        actual = load_workspace(source)
+        self._assert_same_workspace_fields(expected, actual)
+        for key in DAILY_SCRIPT_KEYS:
+            self.assertIsNone(getattr(actual, key))
+
+
+class CoreRegistryContractTests(unittest.TestCase):
+    def test_subject_question_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / WORKSPACE_FILENAME
+            doc = copy.deepcopy(BASE_DOCUMENT)
+            _write_doc(source, doc)
+            self.assertEqual(load_workspace(source).subject_profiles["alpha"].question_source,
+                             "full_exam")
+            for value in ("full_exam", "partial_recall", "textbook_only"):
+                with self.subTest(value=value):
+                    doc["subjects"]["alpha"]["question_source"] = value
+                    _write_doc(source, doc)
+                    profile = load_workspace(source).subject_profiles["alpha"]
+                    self.assertEqual(profile.question_source, value)
+            for value, message in (("exam_only", "unknown question source"),
+                                   (False, "expected a string")):
+                with self.subTest(value=value):
+                    doc["subjects"]["alpha"]["question_source"] = value
+                    _write_doc(source, doc)
+                    with self.assertRaisesRegex(ContractError, message) as caught:
+                        load_workspace(source)
+                    self.assertEqual(caught.exception.path, "subjects.alpha.question_source")
+
+    def test_reference_paths_required_by_subject_features(self) -> None:
+        for key, feature in (("topic_weights", "weighted_mastery"),
+                             ("vocabulary_db", "vocabulary")):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as temporary:
+                source = Path(temporary) / WORKSPACE_FILENAME
+                doc = copy.deepcopy(BASE_DOCUMENT)
+                del doc["reference"][key]
+                field = f"reference.{key}"
+                _write_doc(source, doc)
+                workspace = load_workspace(source)
+                self.assertIsNone(getattr(workspace, key))
+                with self.assertRaisesRegex(ContractError, "not registered") as caught:
+                    workspace.require(field)
+                self.assertEqual(caught.exception.path, field)
+
+                doc["subjects"]["beta"]["features"] = [feature]
+                _write_doc(source, doc)
+                with self.assertRaisesRegex(ContractError, "required field is missing") as caught:
+                    load_workspace(source)
+                self.assertEqual(caught.exception.path, field)
+
+    def test_ai_draft_profiles_registration(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            profiles = root / "executors.yaml"
+            profiles.touch()
+            doc = copy.deepcopy(BASE_DOCUMENT)
+            doc["settings"] = {"ai_draft_profiles": profiles.name}
+            _write_doc(source, doc)
+            ws = load_workspace(source)
+            self.assertEqual(ws.ai_draft_profiles, profiles)
+            self.assertEqual(ws.require("settings.ai_draft_profiles"), profiles)
+
+    def test_preferences_registration_in_main_or_local(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / WORKSPACE_FILENAME
+            preferences = root / "prefs.yaml"
+            preferences.touch()
+            doc = copy.deepcopy(BASE_DOCUMENT)
+            settings = {"preferences": preferences.name}
+            doc["settings"] = settings
+            _write_doc(source, doc)
+            self.assertEqual(load_workspace(source).require("settings.preferences"), preferences)
+
+            _write_local_doc(root, {"schema_version": 1, "settings": settings})
+            with self.assertRaises(ContractError) as caught:
+                load_workspace(source)
+            self.assertEqual(caught.exception.path, "local.settings.preferences")
+
+            doc["settings"] = {}
+            _write_doc(source, doc)
+            self.assertEqual(load_workspace(source).require("settings.preferences"), preferences)
 
 
 if __name__ == "__main__":

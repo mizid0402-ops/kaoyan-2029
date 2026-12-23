@@ -19,6 +19,7 @@ import yaml
 
 from ky.models import ContractError, load_config, load_review_items
 from ky.planner import port
+from ky.file_io.canonical_json import canonical_json_bytes
 from ky.schedule.longitudinal import DayPlan
 from ky.schedule.planning import (
     Phase,
@@ -26,8 +27,9 @@ from ky.schedule.planning import (
     route_plan_to_mapping,
 )
 from ky.__main__ import route_main
-from ky.storage.day_plan_store import DayPlanStore, StorageError, WriteReport
-from ky.storage.route_store import RoutePlanStore
+from ky.file_io.records import StorageError
+from ky.plan_store.day import DayPlanStore
+from ky.plan_store.route import RoutePlanStore
 from ky.storage.review_shards import ReviewShardStore
 from ky.workspace import WORKSPACE_FILENAME, load_workspace
 from tests._fixtures import LegacyConfigView
@@ -212,7 +214,7 @@ class PlannerPortContractTests(unittest.TestCase):
         self.assertEqual(first, second_path.read_bytes())
         self.assertEqual(digest, second_digest)
         self.assertEqual(
-            port.canonical_json_bytes({"z": "é", "a": [2]}),
+            canonical_json_bytes({"z": "é", "a": [2]}),
             b'{"a":[2],"z":"\xc3\xa9"}',
         )
 
@@ -324,7 +326,10 @@ class PlannerPortContractTests(unittest.TestCase):
         self.assertIn('"route_plan": None', source)
         self.assertNotIn("route_planner_input_data", source)
         baseline = types.ModuleType("planner_port_f0df351")
-        exec(compile(source, "planner_port_f0df351.py", "exec"), baseline.__dict__)
+        from tests._baseline_harness import legacy_storage_imports
+
+        with legacy_storage_imports(ROOT, "atomic", "day_plan_store"):
+            exec(compile(source, "planner_port_f0df351.py", "exec"), baseline.__dict__)
 
         config = load_config(self.config_path)
         old_data = baseline._build_input_data(
@@ -334,8 +339,8 @@ class PlannerPortContractTests(unittest.TestCase):
             DAY, config_path=self.config_path, workspace=self.workspace,
         )
         self.assertEqual(
-            port.canonical_json_bytes(_rename_legacy_key(old_data)),
-            port.canonical_json_bytes(new_data),
+            canonical_json_bytes(_rename_legacy_key(old_data)),
+            canonical_json_bytes(new_data),
         )
 
     def test_day_input_selects_phase_at_boundary_and_is_null_on_exam_date(self) -> None:
@@ -468,12 +473,12 @@ class PlannerPortContractTests(unittest.TestCase):
         wrong_kind_data = {
             "schema_version": 1, "kind": "planner_input", "day": DAY.isoformat(),
         }
-        wrong_kind_hash = hashlib.sha256(port.canonical_json_bytes(wrong_kind_data)).hexdigest()
+        wrong_kind_hash = hashlib.sha256(canonical_json_bytes(wrong_kind_data)).hexdigest()
         wrong_kind_path = self.staging / "inputs" / (
             f"route--{DAY.isoformat()}--{wrong_kind_hash[:12]}.json"
         )
         wrong_kind_path.parent.mkdir(parents=True, exist_ok=True)
-        wrong_kind_path.write_bytes(port.canonical_json_bytes(wrong_kind_data))
+        wrong_kind_path.write_bytes(canonical_json_bytes(wrong_kind_data))
         wrong_kind = self._write_route_proposal(
             wrong_kind_hash, path=self.route_proposal_dir / "wrong-kind.yaml",
         )
@@ -551,7 +556,7 @@ class PlannerPortContractTests(unittest.TestCase):
             self.assertEqual(written_path, target)
             self.assertEqual(written_digest, digest)
             self.assertEqual(outside.read_bytes(), original)
-            self.assertEqual(target.read_bytes(), port.canonical_json_bytes(data))
+            self.assertEqual(target.read_bytes(), canonical_json_bytes(data))
 
     def test_staged_proposal_applies_with_audited_source(self) -> None:
         _, digest = self._input()
@@ -608,7 +613,7 @@ class PlannerPortContractTests(unittest.TestCase):
         input_path, digest = self._input()
         package = json.loads(input_path.read_text(encoding="utf-8"))
         package["default_daily_minutes"] += 1
-        input_path.write_bytes(port.canonical_json_bytes(package))
+        input_path.write_bytes(canonical_json_bytes(package))
         proposal = self._write_proposal(input_hash=digest)
         with self.assertRaisesRegex(ContractError, "input package hash mismatch"):
             port.apply_staged_proposal(proposal, store=self.store, config_path=self.config_path,
@@ -618,7 +623,7 @@ class PlannerPortContractTests(unittest.TestCase):
         input_path, _ = self._input()
         package = json.loads(input_path.read_text(encoding="utf-8"))
         package["day"] = "2026-09-16"
-        encoded = port.canonical_json_bytes(package)
+        encoded = canonical_json_bytes(package)
         digest = hashlib.sha256(encoded).hexdigest()
         renamed = input_path.with_name(f"{DAY.isoformat()}--{digest[:12]}.json")
         input_path.unlink()

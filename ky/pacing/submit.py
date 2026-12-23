@@ -25,11 +25,13 @@ from ky.models import ContractError, load_config, load_yaml_text
 from ky.pacing.input import pacing_input_from_snapshot
 from ky.pacing.port import PacingSettings, apply_pacing, load_settings_source
 from ky.pacing.storage import report_path
-from ky.planner.port import canonical_json_bytes
+from ky.file_io.canonical_json import canonical_json_bytes
+from ky.planner.learning import validate_diagnostic_response, validate_learning_response
 from ky.schedule.budget import daily_base_minutes, hard_review_cap_minutes
 from ky.schedule.planning import RoutePlan, parse_route_plan, route_plan_to_mapping
-from ky.storage.day_plan_store import DayPlanStore, StorageError
-from ky.storage.route_store import RoutePlanStore
+from ky.file_io.records import StorageError
+from ky.freeze.event_store import FreezeEventStore
+from ky.plan_store.route import RoutePlanStore
 from ky.storage.review_shards import load_review_queue
 from ky.timetable import timetable_for_workspace
 from ky.workspace import load_workspace
@@ -40,7 +42,9 @@ _PROPOSAL_REQUIRED_KEYS = {
     "schema_version", "kind", "actor", "input_hash", "effective_from",
     "base_daily_minutes", "review_minutes", "rationale",
 }
-_PROPOSAL_KEYS = _PROPOSAL_REQUIRED_KEYS | {"notes"}
+_PROPOSAL_KEYS = _PROPOSAL_REQUIRED_KEYS | {
+    "notes", "learning_response", "diagnostic_response",
+}
 _INTENT_KEYS = {
     "schema_version", "report_hash", "input_hash", "actor", "proposal",
     "proposal_sha256", "base_revision", "target_revision", "b0", "route",
@@ -226,7 +230,7 @@ def _workspace_snapshot(workspace, config_path: Path | None, settings: PacingSet
     route_store = RoutePlanStore(workspace.write_target("state.routes"))
     route_read = route_store.read_state_sources()
     route = route_read.route
-    plans = DayPlanStore(workspace.write_target("state.plans"))
+    plans = FreezeEventStore(workspace.write_target("state.plans"))
     queue = load_review_queue(workspace.write_target("state.review_queue"))
     return config, availability, timetable, route_store, route, plans, queue
 
@@ -427,6 +431,12 @@ def _submit_new(path: Path, proposal: Mapping[str, Any], package: Mapping[str, A
         raise ContractError("input is stale; regenerate the pacing package", path.as_posix())
     if canonical_json_bytes(package) != canonical_json_bytes(fresh):
         raise ContractError("input package is no longer current", input_path.as_posix())
+    validate_learning_response(
+        proposal.get("learning_response"), fresh.get("learning_context"),
+    )
+    validate_diagnostic_response(
+        proposal.get("diagnostic_response"), fresh.get("learning_context"),
+    )
     report_hash, b0, route = _validate_guardrails(
         proposal, settings, package, end, today, snapshot,
     )

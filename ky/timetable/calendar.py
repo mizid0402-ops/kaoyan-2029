@@ -8,7 +8,7 @@ Public interfaces: :class:`TimetableCalendar`, :func:`timetable_for_workspace`,
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -33,6 +33,7 @@ from ky.timetable._models import (
 from ky.timetable.school import _school_from_mapping
 from ky.timetable.timetable import timetable_from_mapping
 from ky.workspace import Workspace
+from ky.timetable_changes import CourseSlot, CourseChanges, load_course_changes
 
 
 def _course_rows(
@@ -142,12 +143,66 @@ class TimetableCalendar:
     timetable: Timetable
     schools: Mapping[str, SchoolProfile]
     sources: Mapping[str, str]
+    course_changes: CourseChanges | None = None
 
     def _semester_for(self, day: date) -> Semester | None:
         for semester in self.timetable.semesters:
             if semester.week1_monday <= day < semester.end_exclusive:
                 return semester
         return None
+
+    def original_course_slots(self, day: date) -> tuple[CourseSlot, ...]:
+        """Read baseline occurrences; follow borrows only the original rules (M43)."""
+        value = _is_day(day, "day")
+        semester = self._semester_for(value)
+        if semester is None:
+            return ()
+        no_class, followed = _exception_for(semester, value)
+        if no_class:
+            return ()
+        source = followed if followed is not None else value
+        week = (source - semester.week1_monday).days // 7 + 1
+        result = []
+        for index, course in enumerate(semester.courses):
+            if course.weekday == source.isoweekday() and week in course.weeks:
+                result.extend(CourseSlot(semester.label, value, index, period,
+                                         value, period, course.name)
+                              for period in range(course.first_period, course.last_period + 1))
+        return tuple(result)
+
+    def course_slots(self, day: date) -> tuple[CourseSlot, ...]:
+        """Resolve actual single-period occurrences, retaining their original identity."""
+        base = self.original_course_slots(day)
+        if self.course_changes is None:
+            return base
+        positions = self.course_changes.positions
+        slots = [slot for slot in base if slot.key not in positions]
+        originals = {}
+        for key, (target, period) in positions.items():
+            if target != day.isoformat():
+                continue
+            origin_day = date.fromisoformat(key[1])
+            if origin_day not in originals:
+                originals[origin_day] = {slot.key: slot
+                                         for slot in self.original_course_slots(origin_day)}
+            original = originals[origin_day].get(key)
+            if original is None:
+                raise ContractError("调课记录对应的原始课程不存在", "state.timetable_changes")
+            slots.append(replace(original, day=day, period=period))
+        return tuple(sorted(slots, key=lambda slot: (slot.period, slot.key)))
+
+    def _changed_classes(self, day, school):
+        slots = self.course_slots(day)
+        groups = []
+        for slot in sorted(slots, key=lambda item: (item.key[:3], item.period)):
+            identity = slot.key[:3]
+            if groups and groups[-1][0] == identity and groups[-1][3] + 1 == slot.period:
+                groups[-1][3] = slot.period
+            else:
+                groups.append([identity, slot.name, slot.period, slot.period])
+        rows = tuple((name, first, last, format_time(school.periods[first].start),
+                      format_time(school.periods[last].end)) for _key, name, first, last in groups)
+        return rows, tuple(sorted({slot.period for slot in slots}))
 
     def day(self, day: date, base_minutes: int) -> DaySchedule | None:
         """Return the schedule for a covered date, or ``None`` outside all terms.
@@ -169,6 +224,13 @@ class TimetableCalendar:
             classes, periods = (), ()
         else:
             classes, periods = _course_rows(semester, school, course_day)
+        positions = {} if self.course_changes is None else self.course_changes.positions
+        if any(key[1] == value.isoformat() or target[0] == value.isoformat()
+               for key, target in positions.items()):
+            classes, periods = self._changed_classes(value, school)
+            no_class = no_class and not classes
+            if classes and weekday_used is None:
+                weekday_used = value.isoweekday()
         blocks = _block_count(periods, school)
         segments, free_minutes = _free_segments(periods, school, self.timetable)
         cap = self.timetable.rules.daily_cap_minutes
@@ -327,4 +389,9 @@ def timetable_for_workspace(workspace: Workspace) -> TimetableCalendar | None:
         validate_semester_references(semester, school, f"semesters[{index}]")
         loaded_school = loaded[semester.school]
         sources[_source_key(workspace.root, loaded_school.path)] = loaded_school.sha256
-    return build_calendar(timetable, loaded, sources)
+    calendar = build_calendar(timetable, loaded, sources)
+    changes = load_course_changes(workspace, sources)
+    if changes is None:
+        return calendar
+    return replace(calendar, course_changes=changes,
+                   sources=MappingProxyType({**sources, **changes.fingerprint}))

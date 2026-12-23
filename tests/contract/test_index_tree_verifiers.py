@@ -16,11 +16,11 @@ from typing import Any, NamedTuple
 
 import yaml
 
+from ky.exam.index_verify import verify
 from ky.exam.paper_shape import load_paper_shapes
 from ky.knowledge.knowledge_point import load_knowledge_points
 from ky.ledger import load_ledger
 from ky.workspace import load_workspace
-from tools.verify_408_index import verify
 from tests._resources import require_path
 
 

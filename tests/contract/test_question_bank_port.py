@@ -6,7 +6,7 @@ import io
 import json
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +14,7 @@ import yaml
 
 from ky.models import ContractError
 from ky.question_bank import (
+    DIFFICULTIES,
     adapted_question_group_all_retired,
     append_question,
     adapted_question_input_data,
@@ -27,7 +28,7 @@ from ky.question_bank import (
 )
 from ky.__main__ import planner_input_main, question_bank_main, review_questions_main
 from ky.schedule.completion import CompletionEvent, ReviewCompletion
-from ky.storage.day_plan_store import DayPlanStore
+from ky.schedule.completion_store import CompletionStore
 from ky.storage.review_shards import ReviewShardStore
 from ky.models import validate_review_item
 from ky.workspace import WORKSPACE_FILENAME, load_workspace
@@ -36,6 +37,9 @@ ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / WORKSPACE_FILENAME
 PARENT = "math1.demo.chapter"
 POINT = f"{PARENT}.item"
+_LEVELS = DIFFICULTIES
+# Last commit before M50-A1: select_adapted_question has no difficulty / exclude_ids yet.
+QUESTION_BANK_BASELINE = "3ec1b7b88d51c28e6bb239872a977dc69052a2ff"
 
 
 def _question(sequence: int, **updates: object) -> dict:
@@ -155,7 +159,9 @@ class QuestionBankPortTests(unittest.TestCase):
             _, digest = create_adapted_question_input(POINT, workspace_path=registry)
             staged = workspace.write_target("staging") / "question_bank/proposal.yaml"
             staged.parent.mkdir(parents=True)
-            proposal = {**_question(1), "input_hash": digest}
+            # Rule F accepts identical content; a changed question with the same ID still
+            # reaches the shared strict-sequence preflight in both modes.
+            proposal = {**_question(1, answer="改写答案"), "input_hash": digest}
             staged.write_text(yaml.safe_dump(proposal), encoding="utf-8")
 
             errors = []
@@ -199,8 +205,11 @@ class QuestionBankPortTests(unittest.TestCase):
     def test_retirement_is_write_once_skipped_and_allows_tenth_sequence(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            # M50-A1: at most three active questions per level, so nine fill all three levels.
             for sequence in range(1, 10):
-                append_question(root, _question(sequence))
+                append_question(root, _question(
+                    sequence, difficulty=_LEVELS[(sequence - 1) % len(_LEVELS)],
+                ))
             first_retirement = retire_question(
                 root, f"qb-{POINT}-01", "答案有误", "2026-10-01",
             )
@@ -316,6 +325,127 @@ class QuestionBankPortTests(unittest.TestCase):
                                     POINT, (PARENT,), {})["knowledge_point_id"], PARENT,
         )
 
+    def test_difficulty_accepts_the_three_levels_only(self) -> None:
+        for level in _LEVELS:
+            with self.subTest(level=level):
+                self.assertEqual(validate_question(_question(1, difficulty=level))["difficulty"],
+                                 level)
+        for bad in ("Basic", "hard", "", None, 1, ["basic"]):
+            with self.subTest(bad=bad), self.assertRaises(ContractError) as caught:
+                validate_question(_question(1, difficulty=bad))
+            self.assertTrue(caught.exception.path.endswith(".difficulty"))
+
+    def test_capacity_needs_both_total_and_per_level_room(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for sequence in (1, 2, 3):
+                append_question(root, _question(sequence))
+            with self.assertRaisesRegex(ContractError, "three questions at this difficulty") as e:
+                append_question(root, _question(4))
+            self.assertEqual(e.exception.path, (root / POINT).as_posix())
+            # Another level still has room, and the sequence is the next one across levels.
+            append_question(root, _question(4, difficulty="intermediate"))
+            with self.assertRaisesRegex(ContractError, "expected next question id"):
+                append_question(root, _question(9, difficulty="advanced"))
+            for sequence, level in ((5, "intermediate"), (6, "intermediate"),
+                                    (7, "advanced"), (8, "advanced"), (9, "advanced")):
+                append_question(root, _question(sequence, difficulty=level))
+            for level in _LEVELS:
+                with self.subTest(level=level), self.assertRaisesRegex(
+                    ContractError, "already has nine questions",
+                ):
+                    append_question(root, _question(10, difficulty=level))
+
+    def test_retired_questions_do_not_count_toward_the_level_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for sequence in (1, 2, 3):
+                append_question(root, _question(sequence))
+            retire_question(root, f"qb-{POINT}-02", "停用", "2026-10-01")
+            fourth = append_question(root, _question(4))
+            self.assertEqual(fourth.name, f"qb-{POINT}-04.yaml")
+            with self.assertRaisesRegex(ContractError, "three questions at this difficulty"):
+                append_question(root, _question(5))
+
+    def test_selection_by_difficulty_stays_in_the_nearest_group_and_skips_excluded(self) -> None:
+        group = [_question(1), _question(2, difficulty="intermediate"),
+                 _question(3, difficulty="intermediate"), _question(4, difficulty="advanced")]
+        ids = {number: f"qb-{POINT}-{number:02d}" for number in range(1, 5)}
+        picked = select_adapted_question(group, POINT, (PARENT,), {}, difficulty="intermediate")
+        self.assertEqual(picked["id"], ids[2])
+        picked = select_adapted_question(group, POINT, (PARENT,), {}, difficulty="intermediate",
+                                         exclude_ids={ids[2]})
+        self.assertEqual(picked["id"], ids[3])
+        # No least-recently-used fallback: everything of the level excluded means none.
+        self.assertIsNone(select_adapted_question(
+            group, POINT, (PARENT,), {}, difficulty="advanced", exclude_ids=[ids[4]],
+        ))
+        # The level is looked up in the nearest populated group only (own, then ancestors).
+        parent_question = _question(1, knowledge_point_id=PARENT, id=f"qb-{PARENT}-01",
+                                    difficulty="advanced")
+        self.assertIsNone(select_adapted_question(
+            [*group[:3], parent_question], POINT, (PARENT,), {}, difficulty="advanced",
+        ))
+        self.assertEqual(select_adapted_question(
+            [parent_question], POINT, (PARENT,), {}, difficulty="advanced",
+        )["knowledge_point_id"], PARENT)
+
+    def test_selection_by_difficulty_ignores_retired_and_reports_all_retired_as_none(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            append_question(root, _question(1))
+            append_question(root, _question(2, difficulty="intermediate"))
+            retire_question(root, f"qb-{POINT}-01", "停用", "2026-10-01")
+            bank = load_question_bank(root)
+            self.assertIsNone(select_adapted_question(bank, POINT, (), {}, difficulty="basic"))
+            self.assertEqual(select_adapted_question(
+                bank, POINT, (), {}, difficulty="intermediate")["id"], f"qb-{POINT}-02")
+            retire_question(root, f"qb-{POINT}-02", "停用", "2026-10-01")
+            bank = load_question_bank(root)
+            self.assertIsNone(select_adapted_question(
+                bank, POINT, (PARENT,), {}, difficulty="intermediate"))
+
+    def test_selection_new_arguments_are_checked_before_use(self) -> None:
+        bank = [_question(1)]
+        cases = (
+            ({"difficulty": "hard"}, "difficulty"),
+            ({"difficulty": 1}, "difficulty"),
+            ({"exclude_ids": "qb-x"}, "exclude_ids"),
+            ({"exclude_ids": 3}, "exclude_ids"),
+            ({"exclude_ids": [1]}, "exclude_ids"),
+            ({"exclude_ids": iter(["a"])}, "exclude_ids"),
+        )
+        for kwargs, path in cases:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ContractError) as caught:
+                select_adapted_question(bank, POINT, (), {}, **kwargs)
+            self.assertEqual(caught.exception.path, path)
+
+    def test_plain_selection_equals_the_fixed_baseline(self) -> None:
+        from tests._baseline_harness import fixed_source, legacy_storage_imports, load_isolated
+
+        source = fixed_source(
+            ROOT, QUESTION_BANK_BASELINE, "ky/question_bank/port.py",
+            lambda data: b"exclude_ids" not in data and b"def select_adapted_question" in data,
+        )
+        with legacy_storage_imports(ROOT, "atomic"):
+            old = load_isolated(source, "question_bank_port")
+        questions = [_question(index, difficulty=_LEVELS[index % len(_LEVELS)])
+                     for index in range(1, 8)]
+        questions[1]["retired"] = True
+        parent = _question(1, knowledge_point_id=PARENT, id=f"qb-{PARENT}-01")
+        uses_cases = (
+            {}, {questions[0]["id"]: date(2026, 9, 1)},
+            {question["id"]: date(2026, 9, 1 + index) for index, question in enumerate(questions)},
+        )
+        for uses in uses_cases:
+            for bank in (questions, [*questions, parent], [parent], []):
+                for ancestors in ((), (PARENT,)):
+                    with self.subTest(uses=len(uses), bank=len(bank), ancestors=ancestors):
+                        self.assertEqual(
+                            old.select_adapted_question(bank, POINT, ancestors, uses),
+                            select_adapted_question(bank, POINT, ancestors, uses),
+                        )
+
     def test_syllabus_input_and_non_leaf_submission_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -336,8 +466,26 @@ class QuestionBankPortTests(unittest.TestCase):
             after = sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
             self.assertIsNone(target)
             self.assertEqual(before, after)
-            target, _ = submit_staged_question(staged, workspace_path=registry)
+            target, question = submit_staged_question(staged, workspace_path=registry)
             self.assertTrue(target.is_file())
+            original = target.read_bytes()
+            self.assertEqual(submit_staged_question(staged, workspace_path=registry),
+                             (target, question))
+            self.assertEqual(submit_staged_question(staged, dry_run=True, workspace_path=registry),
+                             (None, question))
+            self.assertEqual(target.read_bytes(), original)
+            changed = {**proposal, "answer": "不同答案"}
+            staged.write_text(yaml.safe_dump(changed, allow_unicode=True), encoding="utf-8")
+            for dry_run in (False, True):
+                with self.assertRaises(ContractError):
+                    submit_staged_question(staged, dry_run=dry_run, workspace_path=registry)
+            self.assertEqual(target.read_bytes(), original)
+            staged.write_text(yaml.safe_dump(proposal, allow_unicode=True), encoding="utf-8")
+            retire_question(workspace.write_target("state.question_bank"), question["id"],
+                            reason="测试停用", retired_on=date(2026, 10, 2))
+            for dry_run in (False, True):
+                with self.assertRaises(ContractError):
+                    submit_staged_question(staged, dry_run=dry_run, workspace_path=registry)
 
     def test_submission_rejects_stale_hash_and_non_candidate_basis(self) -> None:
         entry = {
@@ -395,7 +543,7 @@ class QuestionBankPortTests(unittest.TestCase):
             bank = workspace.write_target("state.question_bank")
             for sequence in (1, 2, 3):
                 append_question(bank, _question(sequence))
-            store = DayPlanStore(workspace.write_target("state.plans"))
+            store = CompletionStore(workspace.write_target("state.plans"))
             for day, sequence in ((date(2026, 9, 28), 1), (date(2026, 9, 29), 2)):
                 store.write_completion_event(CompletionEvent(day, (ReviewCompletion(
                     "review-low", day, check="exercise", outcome="correct",
@@ -438,7 +586,7 @@ class QuestionBankPortTests(unittest.TestCase):
                 "defer_count": 0, "last_quality": None, "self_rating": None,
             })
             ReviewShardStore(workspace.write_target("state.review_queue")).write([item])
-            DayPlanStore(workspace.write_target("state.plans")).write_completion_event(
+            CompletionStore(workspace.write_target("state.plans")).write_completion_event(
                 CompletionEvent(date(2026, 9, 30), (ReviewCompletion(
                     "review-one", date(2026, 9, 30), check="past_question", outcome="incorrect",
                     question_ref="math1-2025-01",
@@ -619,6 +767,291 @@ class QuestionBankPortTests(unittest.TestCase):
                 f'qb-{POINT}-02 --reason "替换为原因" --date 2026-10-01',
                 output.getvalue(),
             )
+
+
+# Last commit before M50-A2: the input package has no ``levels`` / ``next_sequence`` yet.
+LEVELS_INPUT_BASELINE = "6aabf3a74693d2bb3018a19c33c2c66fc22c40bf"
+_PAST_ENTRY = {
+    "question_id": "math1-2025-01", "subject_id": "math1", "exam_year": 2025, "number": 1,
+    "knowledge_point_weights": {PARENT: 1.0}, "locator": {"page": 1},
+    "question_type": "single_choice", "marks": 2, "answer": "A", "answer_kind": "letter",
+}
+
+
+def _stage(workspace, name: str, proposal: dict) -> Path:
+    path = workspace.write_target("staging") / "question_bank" / f"{name}.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(proposal, allow_unicode=True), encoding="utf-8")
+    return path
+
+
+class TaughtLessonsInputTests(unittest.TestCase):
+    def test_input_includes_only_one_point_and_its_descendants(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = load_workspace(_workspace(Path(temporary)))
+            lessons = [
+                {"date": "2026-11-01", "title": "child", "knowledge_point_ids": [POINT],
+                 "goals": "能解释一个基础概念。"},
+                {"date": "2026-11-02", "title": "other",
+                 "knowledge_point_ids": ["math1.demo.tracker"], "goals": None},
+                {"date": "2026-11-03", "title": "parent", "knowledge_point_ids": [PARENT],
+                 "goals": None},
+            ]
+            package, _ = adapted_question_input_data(workspace, PARENT, taught_lessons=lessons)
+            self.assertEqual(package["taught_lessons"], [
+                {"date": "2026-11-01", "title": "child", "goals": "能解释一个基础概念。"},
+                {"date": "2026-11-03", "title": "parent", "goals": None},
+            ])
+            package, _ = adapted_question_input_data(workspace, POINT, taught_lessons=lessons[1:])
+            self.assertEqual(package["taught_lessons"], [])
+
+    def test_taught_lessons_is_validated_before_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace = load_workspace(_workspace(root))
+            with patch("ky.question_bank.port.load_knowledge_points") as read_tree:
+                with self.assertRaises(ContractError) as caught:
+                    adapted_question_input_data(workspace, POINT, taught_lessons=())
+                self.assertEqual(caught.exception.path, "taught_lessons")
+                read_tree.assert_not_called()
+            with self.assertRaises(ContractError) as caught:
+                create_adapted_question_input(
+                    POINT, workspace_path=root / "missing.yaml", taught_lessons=(),
+                )
+            self.assertEqual(caught.exception.path, "taught_lessons")
+
+    def test_new_lesson_does_not_make_existing_input_stale(self) -> None:
+        from ky.daily_learning_content import lesson_titles
+        from tests.contract.test_daily_learning_content import (
+            LESSON_GOALS, lesson_task, write_content,
+        )
+
+        first = date(2026, 11, 1)
+        second = first + timedelta(days=1)
+        before = second + timedelta(days=1)
+        for levels in (None, ("basic",)):
+            with self.subTest(levels=levels), tempfile.TemporaryDirectory() as temporary:
+                registry = _workspace(Path(temporary), register_bank=False)
+                document = yaml.safe_load(registry.read_text(encoding="utf-8"))
+                document["state"].update(question_bank="state/questions",
+                                         daily_learning_content="state/content")
+                registry.write_text(yaml.safe_dump(document), encoding="utf-8")
+                workspace = load_workspace(registry)
+                task = {**lesson_task(), "knowledge_point_ids": [POINT]}
+                write_content(workspace, first, stage_key="stage", task=task)
+                path, digest = create_adapted_question_input(
+                    POINT, levels=levels, workspace_path=registry,
+                    taught_lessons=lesson_titles(workspace, before),
+                )
+                package = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(package["taught_lessons"], [
+                    {"date": first.isoformat(), "title": task["title"], "goals": LESSON_GOALS},
+                ])
+                staged = _stage(workspace, "first", {**_question(1), "input_hash": digest})
+                write_content(workspace, second, stage_key="stage", task=task)
+                stored, _ = submit_staged_question(staged, workspace_path=registry)
+                self.assertEqual(stored, workspace.question_bank / POINT / f"qb-{POINT}-01.yaml")
+
+
+class LevelsInputTests(unittest.TestCase):
+    """M50-A2: one input package for several levels (contracts/question_bank.md §4.1)."""
+
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self.root = Path(self._temporary.name)
+        self.registry = _workspace(self.root)
+        self.workspace = load_workspace(self.registry)
+        self.bank = self.workspace.write_target("state.question_bank")
+
+    def _proposals(self, digest: str, levels, first: int) -> dict[str, dict]:
+        return {level: {**_question(first + index, difficulty=level), "input_hash": digest}
+                for index, level in enumerate(levels)}
+
+    def test_levels_are_validated_first_with_the_levels_path(self) -> None:
+        bad = ((), [], "basic", ("hard",), ("basic", "basic"), (1,), ["basic"], ("Basic",))
+        for levels in bad:
+            for point in (POINT, "math1.demo.tracker"):
+                with self.subTest(levels=levels, point=point), self.assertRaises(
+                    ContractError,
+                ) as caught:
+                    adapted_question_input_data(self.workspace, point, levels)
+                self.assertEqual(caught.exception.path, "levels")
+        with self.assertRaises(ContractError) as caught:
+            create_adapted_question_input(POINT, levels=("hard",),
+                                          workspace_path=self.root / "missing.yaml")
+        self.assertEqual(caught.exception.path, "levels")
+
+    def test_levels_are_ordered_shallow_to_deep_and_next_sequence_is_added(self) -> None:
+        package, digest = adapted_question_input_data(
+            self.workspace, POINT, ("advanced", "basic"))
+        self.assertEqual(package["levels"], ["basic", "advanced"])
+        self.assertEqual(package["next_sequence"], 1)
+        same, same_digest = adapted_question_input_data(
+            self.workspace, POINT, ("basic", "advanced"))
+        self.assertEqual((package, digest), (same, same_digest))
+
+    def test_next_sequence_counts_retired_questions(self) -> None:
+        for sequence in (1, 2, 3):
+            append_question(self.bank, _question(sequence))
+        retire_question(self.bank, f"qb-{POINT}-03", "停用", "2026-10-01")
+        package, _ = adapted_question_input_data(self.workspace, POINT, _LEVELS)
+        self.assertEqual(package["next_sequence"], 4)
+
+    def test_levels_need_a_registered_bank_and_free_sequence_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            other = load_workspace(_workspace(Path(temporary), register_bank=False))
+            with self.assertRaises(ContractError) as caught:
+                adapted_question_input_data(other, POINT, _LEVELS)
+            self.assertEqual(caught.exception.path, "state.question_bank")
+            # Without levels the old behaviour needs no bank.
+            adapted_question_input_data(other, POINT)
+        with patch("ky.question_bank.port._next_sequence", return_value=98):
+            with self.assertRaises(ContractError) as caught:
+                adapted_question_input_data(self.workspace, POINT, _LEVELS)
+        self.assertEqual(caught.exception.path, "knowledge_point_id")
+
+    def test_input_without_levels_equals_the_fixed_baseline(self) -> None:
+        from tests._baseline_harness import fixed_source, legacy_storage_imports, load_isolated
+
+        source = fixed_source(
+            ROOT, LEVELS_INPUT_BASELINE, "ky/question_bank/port.py",
+            lambda data: b"next_sequence" not in data and b"_checked_levels" not in data,
+        )
+        with legacy_storage_imports(ROOT, "atomic"):
+            old = load_isolated(source, "question_bank_port")
+        for entries in ([], [_PAST_ENTRY]):
+            with tempfile.TemporaryDirectory() as temporary:
+                workspace = load_workspace(_workspace(Path(temporary), entries=entries))
+                for point in (POINT, PARENT):
+                    with self.subTest(entries=len(entries), point=point):
+                        self.assertEqual(old.adapted_question_input_data(workspace, point),
+                                         adapted_question_input_data(workspace, point))
+                        self.assertEqual(
+                            old.adapted_question_input_data(workspace, point),
+                            adapted_question_input_data(workspace, point, None))
+
+    def test_cli_without_levels_equals_the_fixed_baseline(self) -> None:
+        from tests._baseline_harness import fixed_source, legacy_storage_imports, load_isolated
+
+        port_source = fixed_source(
+            ROOT, LEVELS_INPUT_BASELINE, "ky/question_bank/port.py",
+            lambda data: b"next_sequence" not in data,
+        )
+        main_source = fixed_source(
+            ROOT, LEVELS_INPUT_BASELINE, "ky/__main__.py",
+            lambda data: b"--levels" not in data and b"def planner_input_main" in data,
+        )
+        # AGENTS.md 12a: the archived CLI imports ky.workspace_catalog (moved to
+        # ky.daily_learning_content.module_catalog) and legacy CLIs removed in 1982b88.
+        import types
+        import ky.daily_learning_content.module_catalog as module_catalog
+
+        def _removed_cli(*_args, **_kwargs):
+            raise RuntimeError("legacy CLI package was removed in 1982b88")
+
+        stubs = {"ky.workspace_catalog": module_catalog}
+        for pkg_name, entry_name in (
+            ("ky.charts", "chart_main"),
+            ("ky.daily_routine", "daily_routine_main"),
+            ("ky.daily_run", "daily_run_main"),
+            ("ky.gap_fill", "gap_fill_main"),
+            ("ky.stage_quiz", "stage_quiz_main"),
+            ("ky.web", "web_main"),
+        ):
+            pkg = types.ModuleType(pkg_name)
+            cli = types.ModuleType(f"{pkg_name}.cli")
+            setattr(cli, entry_name, _removed_cli)
+            pkg.cli = cli
+            stubs[pkg_name] = pkg
+            stubs[f"{pkg_name}.cli"] = cli
+        with patch.dict("sys.modules", stubs):
+            with legacy_storage_imports(ROOT, "route_store"):
+                old_main = load_isolated(main_source, "main")
+                old_port = load_isolated(port_source, "question_bank_port")
+        old_main.create_adapted_question_input = old_port.create_adapted_question_input
+        arguments = ["--kind", "adapted-questions", "--knowledge-point", POINT,
+                     "--workspace", str(self.registry)]
+        results = []
+        for main in (old_main.planner_input_main, planner_input_main):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = main(list(arguments))
+            written = sorted(path.relative_to(self.root).as_posix()
+                             for path in (self.root / "staging" / "inputs").iterdir())
+            contents = [path.read_bytes() for path in
+                        sorted((self.root / "staging" / "inputs").iterdir())]
+            results.append((code, stdout.getvalue(), stderr.getvalue(), written, contents))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0][0], 0)
+
+    def test_three_levels_submit_in_order_from_one_package(self) -> None:
+        path, digest = create_adapted_question_input(
+            POINT, levels=_LEVELS, workspace_path=self.registry)
+        package = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((package["levels"], package["next_sequence"]), (list(_LEVELS), 1))
+        proposals = self._proposals(digest, _LEVELS, package["next_sequence"])
+        staged = {level: _stage(self.workspace, level, raw) for level, raw in proposals.items()}
+        for index, level in enumerate(_LEVELS, 1):
+            stored, question = submit_staged_question(
+                staged[level], workspace_path=self.registry)
+            self.assertEqual(stored, self.bank / POINT / f"qb-{POINT}-{index:02d}.yaml")
+            self.assertEqual(question["difficulty"], level)
+        self.assertEqual([item["difficulty"] for item in load_question_bank(self.bank)],
+                         list(_LEVELS))
+
+    def test_out_of_order_submission_is_refused_by_the_sequence_rule(self) -> None:
+        _, digest = create_adapted_question_input(
+            POINT, levels=_LEVELS, workspace_path=self.registry)
+        proposals = self._proposals(digest, _LEVELS, 1)
+        staged = _stage(self.workspace, "second", proposals[_LEVELS[1]])
+        with self.assertRaisesRegex(ContractError, "expected next question id"):
+            submit_staged_question(staged, workspace_path=self.registry)
+        self.assertEqual(load_question_bank(self.bank), ())
+
+    def test_difficulty_must_be_one_of_the_package_levels(self) -> None:
+        wanted = (_LEVELS[0], _LEVELS[2])
+        _, digest = create_adapted_question_input(
+            POINT, levels=wanted, workspace_path=self.registry)
+        staged = _stage(self.workspace, "wrong", {
+            **_question(1, difficulty=_LEVELS[1]), "input_hash": digest})
+        with self.assertRaises(ContractError) as caught:
+            submit_staged_question(staged, workspace_path=self.registry)
+        self.assertEqual(caught.exception.path, "difficulty")
+
+    def test_a_changed_input_makes_every_proposal_stale(self) -> None:
+        _, digest = create_adapted_question_input(
+            POINT, levels=_LEVELS, workspace_path=self.registry)
+        staged = _stage(self.workspace, "first", {
+            **_question(1), "input_hash": digest})
+        index = self.root / "indexes" / "questions.json"
+        index.write_text(json.dumps({"entries": [_PAST_ENTRY]}), encoding="utf-8")
+        with self.assertRaises(ContractError) as caught:
+            submit_staged_question(staged, workspace_path=self.registry)
+        self.assertEqual(caught.exception.path, "input_hash")
+        self.assertEqual(load_question_bank(self.bank), ())
+
+    def test_cli_levels_option(self) -> None:
+        base = ["--kind", "adapted-questions", "--knowledge-point", POINT,
+                "--workspace", str(self.registry)]
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = planner_input_main([*base, "--levels", "advanced,basic"])
+        self.assertEqual(code, 0)
+        written = Path(stdout.getvalue().splitlines()[0].removeprefix("input: "))
+        self.assertEqual(json.loads(written.read_text(encoding="utf-8"))["levels"],
+                         ["basic", "advanced"])
+        self.assertTrue(written.name.startswith(f"adapted--{POINT}--"))
+        for levels in ("hard", "basic,basic", ""):
+            stderr = io.StringIO()
+            with self.subTest(levels=levels), contextlib.redirect_stderr(stderr):
+                self.assertEqual(planner_input_main([*base, "--levels", levels]), 2)
+            self.assertIn("levels", stderr.getvalue())
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = planner_input_main(["--kind", "day", "--date", "2026-11-10",
+                                       "--levels", "basic", "--workspace", str(self.registry)])
+        self.assertEqual(code, 3)
 
 
 if __name__ == "__main__":

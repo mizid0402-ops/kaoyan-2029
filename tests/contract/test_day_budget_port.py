@@ -28,7 +28,7 @@ from ky.schedule.planning import Phase, RoutePlan
 from ky.schedule.review_clip import select_daily_reviews
 from ky.schedule.review_clip import ReviewPolicy
 from ky.storage.review_shards import ReviewShardStore
-from ky.storage.route_store import RoutePlanStore
+from ky.plan_store.route import RoutePlanStore
 from ky.workspace import WORKSPACE_FILENAME, load_workspace
 from tests._baseline_harness import ProcessResult, compare_runs, fixed_source, output_tree
 
