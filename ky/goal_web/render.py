@@ -1,6 +1,6 @@
 """goal_web offline HTML renderer backed by goal_api and goal_ui (contracts/goal_web.md).
 
-Public interface: render_day_html.
+Public interface: render_day_html, render_demo_html.
 """
 
 from __future__ import annotations
@@ -25,4 +25,27 @@ def render_day_html(view: DayView, *, days: Sequence[date] = ()) -> str:
     day_payload = project_day(view)
     return render_inline_html(
         context=context, days_payload=days_payload, day_payload=day_payload,
+    )
+
+
+def render_demo_html(views: Sequence[DayView], *, default_day: date | None = None) -> str:
+    """Render multiple days into one self-contained static demo HTML file."""
+    if not views or not all(isinstance(v, DayView) for v in views):
+        raise ContractError("expected non-empty DayView sequence", "views")
+    ordered = sorted(views, key=lambda v: v.day)
+    subject_id = ordered[0].subject_id
+    days = tuple(v.day for v in ordered)
+    chosen = ordered[-1] if default_day is None else next(
+        (v for v in ordered if v.day == default_day), ordered[-1],
+    )
+    context = project_context(
+        subject_id=subject_id, days=days, default_day=chosen.day,
+    )
+    days_payload = project_days(subject_id=subject_id, days=days)
+    payloads = {v.day.isoformat(): project_day(v) for v in ordered}
+    return render_inline_html(
+        context=context,
+        days_payload=days_payload,
+        day_payload=payloads[chosen.day.isoformat()],
+        day_payloads=payloads,
     )

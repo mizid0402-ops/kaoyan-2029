@@ -1,0 +1,70 @@
+name: Deploy TELOS Demo to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "ky/goal_ui/**"
+      - "ky/goal_web/**"
+      - "ky/goal_api/**"
+      - "examples/demo/**"
+      - ".github/workflows/deploy-demo.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install minimal runtime dependencies
+        run: python -m pip install --upgrade pip PyYAML python-dateutil tzdata
+
+      - name: Build self-contained multi-day demo
+        run: |
+          python -m ky goal-web render-demo \
+            --store-root examples/demo/goal_store \
+            --subject demo \
+            --out dist/index.html
+
+      - name: Verify demo output contains no local paths
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import re
+          text = Path("dist/index.html").read_text(encoding="utf-8")
+          for pat in (r"127\.0\.0\.1", r"localhost", r"file:///", r"[A-Za-z]:\\Users\\"):
+              if re.search(pat, text):
+                  raise SystemExit(f"Blocked forbidden pattern in demo output: {pat}")
+          print(f"Privacy scan passed ({len(text.encode('utf-8'))} bytes)")
+          PY
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "./dist"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

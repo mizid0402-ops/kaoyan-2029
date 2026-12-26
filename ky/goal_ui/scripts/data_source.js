@@ -37,7 +37,7 @@
   };
 
   function EmbeddedDataSource(embedded) {
-    this.mode = "offline";
+    this.mode = embedded.mode || "offline";
     this._embedded = embedded;
   }
 
@@ -50,6 +50,10 @@
   };
 
   EmbeddedDataSource.prototype.getDay = function (day) {
+    var payloads = this._embedded.day_payloads;
+    if (payloads && Object.prototype.hasOwnProperty.call(payloads, day)) {
+      return Promise.resolve(payloads[day]);
+    }
     var payload = this._embedded.day_payload;
     if (payload && payload.day === day) {
       return Promise.resolve(payload);

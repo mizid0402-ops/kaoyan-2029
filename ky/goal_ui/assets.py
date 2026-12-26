@@ -73,6 +73,7 @@ def render_inline_html(
     context: dict[str, object],
     days_payload: dict[str, object],
     day_payload: dict[str, object],
+    day_payloads: dict[str, dict[str, object]] | None = None,
 ) -> str:
     """Bundle the shared goal_ui shell, CSS, JS and embedded JSON into one offline HTML file."""
     css_text = read_asset("style.css").decode("utf-8")
@@ -80,15 +81,21 @@ def render_inline_html(
         f"<script>\n{_safe_inline_script(read_asset(path).decode('utf-8'))}\n</script>"
         for path in _SCRIPT_FILES
     )
-    embedded = {
-        "mode": "offline",
+    is_demo = day_payloads is not None
+    embedded: dict[str, object] = {
+        "mode": "demo" if is_demo else "offline",
         "context": context,
         "days": days_payload,
         "day_payload": day_payload,
     }
+    if day_payloads is not None:
+        embedded["day_payloads"] = day_payloads
     subject = str(context.get("subject_id", ""))
     day_str = str(day_payload.get("day", ""))
-    title = f"{subject} · {day_str} · 学习记录" if subject and day_str else "学习记录"
+    if is_demo:
+        title = f"TELOS · {subject} 在线演示" if subject else "TELOS · 在线演示"
+    else:
+        title = f"{subject} · {day_str} · 学习记录" if subject and day_str else "学习记录"
     return (
         "<!doctype html>\n"
         "<html lang='zh-CN'>\n"

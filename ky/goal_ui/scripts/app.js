@@ -105,6 +105,7 @@
     var root = document.getElementById("app");
     if (!root || !state.context) return;
     var isOffline = state.source.mode === "offline";
+    var isDemo = state.source.mode === "demo";
     var itemsCount = state.dayPayload && state.dayPayload.training_items
       ? state.dayPayload.training_items.length : 0;
 
@@ -126,16 +127,19 @@
         "<span>" + v.label + "</span>" + badge + "</a>";
     }).join("");
 
+    var modeLabel = isOffline ? "离线快照" : (isDemo ? "在线合成演示" : "本机只读");
+    var brandLabel = isDemo ? "TELOS" : "学习记录";
+
     root.innerHTML =
       "<div class='app'><div class='frame'>" +
       "<header class='top'>" +
       "<div class='top-left'>" +
-      "<a class='brand' href='#/overview'>学习记录</a>" +
+      "<a class='brand' href='#/overview'>" + brandLabel + "</a>" +
       "<span class='tag tag-sub'>" + esc(state.context.subject_id) + "</span>" +
       "</div>" +
       "<div class='top-right'>" +
       daySelectHtml +
-      "<span class='tag'>" + (isOffline ? "离线快照" : "本机只读") + "</span>" +
+      "<span class='tag'>" + modeLabel + "</span>" +
       "</div></header>" +
       "<div class='layout'>" +
       "<aside class='side'><nav class='nav' aria-label='页面导航'>" + navHtml + "</nav></aside>" +

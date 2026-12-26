@@ -134,3 +134,49 @@ class GoalUiTests(unittest.TestCase):
         self.assertIn("outcome: incorrect", out["y3"])
         self.assertIn("hints_used: true", out["y3"])
         self.assertEqual(out["m4"], {})
+
+    def test_render_inline_html_demo_mode_switches_multiple_days(self) -> None:
+        d1 = {"api_version": 1, "subject_id": "demo", "day": "2026-10-01",
+              "plan_id": "p1", "stage_id": "s1",
+              "budget": {"available_minutes": 60, "allocated_minutes": 30, "unused_minutes": 30},
+              "pacing": None, "channels": [], "training_items": [], "review_items": [],
+              "card_items": [], "excluded_unchecked_targets": [],
+              "receipt": {"available": False, "template_text": None, "structured": None}}
+        d2 = dict(d1, day="2026-10-02", plan_id="p2")
+        html_text = render_inline_html(
+            context={"api_version": 1, "subject_id": "demo", "default_day": "2026-10-02",
+                     "latest_day": "2026-10-02", "day_count": 2, "read_only": True},
+            days_payload={"api_version": 1, "subject_id": "demo", "days": ["2026-10-01", "2026-10-02"]},
+            day_payload=d2,
+            day_payloads={"2026-10-01": d1, "2026-10-02": d2},
+        )
+        self.assertIn('"mode": "demo"', html_text)
+        self.assertIn('"day_payloads"', html_text)
+        self.assertIn("2026-10-01", html_text)
+        self.assertIn("2026-10-02", html_text)
+        self.assertNotIn("http://", html_text)
+        self.assertNotIn("https://", html_text)
+        node = shutil.which("node")
+        if node is None:
+            return
+        ds_js = read_asset("scripts/data_source.js").decode("utf-8")
+        script = (
+            "global.window = global;"
+            "global.__GOAL_EMBEDDED__ = "
+            + json.dumps({
+                "mode": "demo",
+                "context": {"subject_id": "demo", "default_day": "2026-10-02"},
+                "days": {"days": ["2026-10-01", "2026-10-02"]},
+                "day_payload": d2,
+                "day_payloads": {"2026-10-01": d1, "2026-10-02": d2},
+            })
+            + ";\n" + ds_js + "\n"
+            + "const src = window.GoalUI.createDataSource();"
+            + "Promise.all([src.getDay('2026-10-01'), src.getDay('2026-10-02')]).then(([a, b]) => {"
+            + "  console.log(JSON.stringify({ mode: src.mode, p1: a.plan_id, p2: b.plan_id }));"
+            + "});"
+        )
+        proc = subprocess.run([node, "-"], input=script, capture_output=True, text=True,
+                              encoding="utf-8", check=True)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out, {"mode": "demo", "p1": "p1", "p2": "p2"})
