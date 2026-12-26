@@ -40,10 +40,7 @@ jobs:
 
       - name: Build self-contained multi-day demo
         run: |
-          python -m ky goal-web render-demo \
-            --store-root examples/demo/goal_store \
-            --subject demo \
-            --out dist/index.html
+          python -c "import sys; from ky.goal_web.cli import goal_web_main; sys.exit(goal_web_main(['render-demo', '--store-root', 'examples/demo/goal_store', '--subject', 'demo', '--out', 'dist/index.html']))"
 
       - name: Verify demo output contains no local paths
         run: |
